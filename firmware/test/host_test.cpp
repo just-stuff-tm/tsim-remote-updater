@@ -6,6 +6,7 @@
 #include "sms_diag.h"
 #include "sms_queue.h"
 #include "tcfg.h"
+#include "holdoff.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -470,6 +471,7 @@ int main() {
     assert(tcfgCmdKind("get name") == TCFG_KIND_NONE);
     assert(tcfgIsSysCmd("TCFG ci=360") && tcfgIsSysCmd("TCFG") && tcfgIsSysCmd("WDCFG int=1"));
     assert(tcfgIsSysCmd("GPSFIX") && tcfgIsSysCmd("GPSCFG auto=0"));
+    assert(tcfgIsSysCmd("HOLD") && tcfgIsSysCmd("RELEASE") && tcfgIsSysCmd("hold") && tcfgIsSysCmd("release"));
     assert(!tcfgIsSysCmd("get name"));
     int kinds[6] = { TCFG_KIND_TCFG, TCFG_KIND_WDCFG, TCFG_KIND_TCFG, TCFG_KIND_PWRCFG, TCFG_KIND_GPSCFG, TCFG_KIND_NONE };
     bool super[6];
@@ -628,5 +630,88 @@ int main() {
     assert(fallback == 86400);
   }
   printf("v1.8.3 host tests OK (qc 2880, 24 h safety, qc_due preserved, no overflow)\n");
+
+  // 19) v1.8.4: Heltec hold-off threshold validate + battery-hold decide (ho=0 is a no-op).
+  {
+    assert(holdValidate(3.30f, 3.70f, 3.40f));
+    assert(holdValidate(3.00f, 3.30f, 3.40f));
+    assert(!holdValidate(3.30f, 3.62f, 3.40f));          // 3.30*1.10-0.005 = 3.625
+    assert(holdValidate(3.30f, 3.625f, 3.40f));
+    assert(!holdValidate(2.99f, 3.70f, 3.40f));          // hlo < 3.0
+    assert(!holdValidate(3.30f, 4.31f, 3.40f));          // hhi > 4.3
+    assert(!holdValidate(3.30f, 3.70f, 3.30f));          // hlo must be strictly below lo
+    assert(!holdValidate(3.40f, 3.80f, 3.40f));
+    assert(holdValidate(3.39f, 3.80f, 3.40f));
+    assert(!strcmp(holdReasonStr(HOLD_REASON_BATTERY), "battery"));
+    assert(!strcmp(holdReasonStr(HOLD_REASON_MANUAL), "manual"));
+    assert(!strcmp(holdReasonStr(HOLD_REASON_NONE), ""));
+    assert(holdReasonFromStr("battery") == HOLD_REASON_BATTERY);
+    assert(holdReasonFromStr("manual") == HOLD_REASON_MANUAL);
+    assert(holdReasonFromStr("") == HOLD_REASON_NONE);
+    assert(holdReasonFromStr(nullptr) == HOLD_REASON_NONE);
+    assert(!strcmp(HOLD_CLI_MSG, "heltec held in reset"));
+    assert(strstr(HOLD_REFUSE_MSG, "held in reset") && strstr(HOLD_REFUSE_MSG, "release it first"));
+
+    HoldIn in = {};
+    in.hlo = 3.30f; in.hhi = 3.70f;
+    // ho=0, not held: never assert (1.8.3)
+    in.ho = 0; in.v = 3.00f; in.held = 0; in.reason = 0; in.suppress = 0;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    in.v = 4.20f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    // USB / invalid voltage never asserts
+    in.ho = 1; in.v = 0.0f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    in.v = 2.49f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    // below hlo: assert
+    in.v = 3.20f;
+    assert(holdDecide(&in) == HOLD_ACT_ASSERT);
+    in.v = 3.29f;
+    assert(holdDecide(&in) == HOLD_ACT_ASSERT);
+    // at/above hlo, not held: none
+    in.v = 3.30f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    in.v = 3.50f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    // suppress skips one auto-assert
+    in.v = 3.20f; in.suppress = 1;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    in.suppress = 0;
+    assert(holdDecide(&in) == HOLD_ACT_ASSERT);
+    // already held, battery, still low: stay
+    in.held = 1; in.reason = HOLD_REASON_BATTERY; in.v = 3.20f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    in.v = 3.69f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    // recovered
+    in.v = 3.70f;
+    assert(holdDecide(&in) == HOLD_ACT_RELEASE);
+    in.v = 4.00f;
+    assert(holdDecide(&in) == HOLD_ACT_RELEASE);
+    // USB while battery-held: do not auto-release (same skip as protection)
+    in.v = 0.0f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    // ho turned off while battery-held: release
+    in.ho = 0; in.v = 3.20f;
+    assert(holdDecide(&in) == HOLD_ACT_RELEASE);
+    // manual hold: never auto-released by voltage or ho
+    in.ho = 1; in.held = 1; in.reason = HOLD_REASON_MANUAL; in.v = 4.20f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    in.ho = 0; in.v = 3.00f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    in.v = 0.0f;
+    assert(holdDecide(&in) == HOLD_ACT_NONE);
+    assert(holdDecide(nullptr) == HOLD_ACT_NONE);
+    // RELEASE of a battery hold while still below hlo: suppress re-hold
+    assert(holdWantSuppress(1, 3.20f, 3.30f) == 1);
+    assert(holdWantSuppress(1, 3.34f, 3.30f) == 1);     // still inside 0.05 V margin
+    assert(holdWantSuppress(1, 3.36f, 3.30f) == 0);
+    assert(holdWantSuppress(0, 3.20f, 3.30f) == 0);     // manual RELEASE does not suppress
+    assert(holdWantSuppress(1, 0.0f, 3.30f) == 0);      // USB: no auto-hold anyway
+    assert(holdSuppressNext(1, 3.20f, 3.30f) == 0);     // consumed after one check
+    assert(holdSuppressNext(0, 3.20f, 3.30f) == 0);
+  }
+  printf("v1.8.4 host tests OK (hold-off validate, decide, USB skip, suppress, ho=0 no-op)\n");
   return 0;
 }

@@ -97,6 +97,24 @@ No wire needed. Every 60 min (`WDCFG upoll=<0|15-1440>`, 0 = off), the T-SIM wak
 - **Calibration** (T-SIM tab › Battery calibration): enter a multimeter reading and the Worker computes a scale factor from the latest idle raw reading. You can also enter a scale/offset by hand, or reset. Settings are queued as a system command (`PWRCFG …`) that the T-SIM picks up at its next wake (Request status, console command or reboot), with no extra text. The T-SIM stores them in NVS. The repeater's own battery value is never calibrated.
 - **Low-battery protection** (LoRa radio tab, off by default): when enabled, the T-SIM also wakes on a timer (default every 30 min) without starting LTE. It reads the idle battery and sends MeshCore `set repeat off` below the OFF level and `set repeat on` at/above the ON level, then verifies with `get repeat`. ON must be at least 10% higher than OFF (defaults 3.40 V / 3.75 V). The state is kept in NVS and reported at the next normal wake, or immediately if you enable that.
 
+## Heltec hold-off (low-battery shutdown for stock MeshCore)
+
+T-SIM firmware **1.8.4+**. A second, lower battery level on top of repeat-off protection. When it is on, the T-SIM holds the Heltec's RST (EN) line low so the Heltec MCU stays in reset and **stops repeating entirely** until the battery recovers. That lets **stock MeshCore** (which has no deep-sleep command) save power. The Heltec still draws some current while held.
+
+- **Dashboard** (T-SIM tab, next to Battery protection): *Heltec hold-off* checkbox (off by default), *Hold Heltec in reset below* (default **3.30 V**) and *Release at* (default **3.70 V**). Release must be at least 10% higher than hold (`hhi >= hlo × 1.10`), and the hold threshold must be strictly below the repeat-off threshold. Settings ride the existing `PWRCFG` command as `ho`, `hlo`, `hhi`. Older T-SIM firmware is refused (the controls show *needs T-SIM 1.8.4*).
+- **Manual Hold Heltec / Release Heltec**: queue system commands `HOLD` / `RELEASE` for the next wake. They are not texted unless you press send. `HOLD` is a manual hold (reason `manual`); `RELEASE` clears a manual or battery hold. A manual hold is **not** auto-released by voltage and persists in NVS across T-SIM reboots until `RELEASE`.
+- **Status**: the dashboard shows Heltec *held in reset (battery)*, *held in reset (manual)*, or *running* from `heltec_hold` / `hold_reason` on telemetry and heartbeats. While held it does not treat the silent Heltec as "not responding" or as a reboot alarm.
+- **Flashing**: the T-SIM and the dashboard refuse a Heltec flash while the Heltec is held; release it first.
+- **Persistence**: hold state and reason are restored on a T-SIM cold boot, before anything can pulse RST, so a held Heltec stays held through T-SIM sleep and reboot.
+
+**Trade-off and power.** Holding RST (ESP32-S3 EN low) halts the Heltec MCU, but the **SX1262 radio is not reset by EN** and keeps whatever state it was in. A repeater idles in continuous receive (~4.6–5.3 mA for SX1262 RX with DCDC), plus LDO quiescent, EN pull-up current into the held-low pin (~0.33 mA with a 10 kΩ pull-up at 3.3 V) and board leakage. Expect roughly **5–6 mA held (an estimate, not measured)** versus ~40–50 mA for stock firmware idling with power saving off, and about the same as or little better than a power-saving fork that duty-cycles RX.
+
+The **zero-draw upgrade** is a P-channel MOSFET or load switch on the Heltec 3V3 (or battery) feed, switched by a T-SIM GPIO. In the typical setup the Heltec may be powered continuously from the T-SIM 3V3 output or from the shared battery with no switch, so there is **no hardware cutoff today**.
+
+
+## Modem status LED and GNSS (1.8.4)
+
+After every modem power-up (`modemPowerOn`, i.e. each full power cycle), once the modem answers AT, the T-SIM sends `AT+CNETLIGHT=0` so the modem's network-status LED stays dark, and `AT+CGNSSPWR=0` so GNSS is off. An `ERROR` reply (for example on a module without GNSS) is ignored. Neither command needs network registration, so they go out right after the modem comes up rather than after registration. The light SMS wake does not reset the modem and keeps the earlier setting. GPS fixes still switch GNSS on when requested and off again afterwards.
 
 The Worker and dashboard don't care which board the repeater is. The T-SIM drives the repeater over 4 wires (TX, RX, RST, BOOT/GPIO0) plus GND. Remote flashing uses Espressif's ROM serial bootloader (esp-serial-flasher). Since v1.6.3 the T-SIM detects the chip after connecting, logs it ("Repeater chip detected: …"), and picks the write address.
 
@@ -320,6 +338,7 @@ Each has a Read button and is included in Read all, the T-SIM settings cache, th
 | `TSIMUPDATE <url> [sha256:<hex>\|md5:<hex>]` | T-SIM self-update (OTA with rollback, ≥ 1.6.0). The dashboard sends this through the `CMD` queue, because a URL plus checksum doesn't fit in one text |
 | `WDCFG int=<0\|30-1440> hb=0\|1 sms=0\|1 [cmd=0\|1] [hwake=0\|1] [upoll=<min> usol=<mV>] [edrx=0\|1] [edrxv=0000-0101] [psm=0\|1] [smesh=0\|1]` | Modem watchdog settings (≥ 1.7.1; `cmd` and int 0 = 24 h since 1.7.2; `hwake` = GPIO6 wake since 1.7.3, `tsim wake` frames and no reboot-on-pulse since 1.7.7, also gates awake detection since 1.7.4; `upoll=<0\|15-1440> usol=<mV>` = daylight uptime check since 1.7.5; `edrx` / `edrxv` / `psm` since 1.7.9, both off by default; `smesh` since 1.7.9, default 1, skips the mesh snapshot on a scheduled `STATUS AUTO` only). A system command queued by the dashboard and picked up at the next wake; never texted |
 | `GPSFIX` / `GPSCFG auto=0\|1 to=<s>` | T-SIM location fix / location settings (≥ 1.6.7). Never texted directly: the dashboard queues them as system commands and wakes the T-SIM with `CMD` (or they ride along with the next `STATUS`) |
+| `HOLD` / `RELEASE` | Hold the Heltec in reset / release it (≥ 1.8.4). Queued as system commands; not texted unless you press send. Manual hold persists across T-SIM reboots until `RELEASE` |
 | `UPDATE <https-url>` | downloads the `.bin` over LTE, flashes the Heltec, verifies MD5, resets it |
 
 Underscores in URLs are sent as `%5F` because SMS (GSM-7) can drop `_`. Use `*-upgrade.bin` images (they keep the repeater's identity). `freshInstall-merged.bin` images wipe its name, keys and settings. Any other text is ignored. The T-SIM never sends texts.

@@ -23,6 +23,7 @@
 #include "sms_diag.h"   // v1.7.11 text-timing diagnostic + SMS UPDATE allow check (host-tested)
 #include "sms_queue.h"  // v1.8.1 SMS hash ring, ordering, poll decisions (host-tested)
 #include "tcfg.h"       // v1.8.0 unified check-ins (TCFG parse, scheduler, dedupe; host-tested)
+#include "holdoff.h"    // v1.8.4 Heltec hold-off (threshold validate + decide; host-tested)
 #include <Update.h>
 #include <Preferences.h>
 #include <esp_ota_ops.h>
@@ -98,6 +99,7 @@ static bool s_sms_opened = false;       // v1.8.1: the first inbox pass of this 
 #define SMS_RECENT_S 180
 static bool s_busy_update = false;
 static bool s_tcp_busy = false;  // true while TLS/TCP socket owns the modem AT UART
+static bool s_heltec_held = false;  // v1.8.4: RST held LOW (NVS); restored before any RST pulse
 
 // v1.7.2 awake deadline: no wake may last forever. Two independent layers:
 //  1. an esp_timer one-shot (runs in the high-priority esp_timer task) that restarts the ESP32;
@@ -228,7 +230,9 @@ static void loadLastResult(void) {
 }
 
 static void heltecPinsRelease() {
-  pinMode(HELTEC_RST_PIN, INPUT);
+  // While held, GPIO1 pad hold keeps RST LOW. Do not retarget RST: gpio_hold_en latches
+  // the current IO mux, so pinMode(INPUT) then gpio_hold_en would latch high-Z.
+  if (!s_heltec_held) pinMode(HELTEC_RST_PIN, INPUT);
   pinMode(HELTEC_BOOT_PIN, INPUT);
   pinMode(HELTEC_UART_TX_PIN, INPUT);
   pinMode(HELTEC_UART_RX_PIN, INPUT);
@@ -337,6 +341,7 @@ static SelfReset s_cons = {false, 0};
 static uint32_t s_hw_self = 0;
 static void wdSave();
 static void heltecReboot() {
+  if (s_heltec_held) { logf("REBOOT: skipped, Heltec held in reset"); return; }
   s_hw_own = rtcNow(); s_up_last_t = 0;
   selfResetMark(s_hm.self, millis());   // v1.7.6: set before the pulse, so the banner can never beat it
   logf("REBOOT: pulsing Heltec RST");
@@ -346,6 +351,26 @@ static void heltecReboot() {
   digitalWrite(HELTEC_RST_PIN, HIGH);
   delay(50);
   pinMode(HELTEC_RST_PIN, INPUT);
+}
+
+// v1.8.4 Heltec RST hold (GPIO1). ESP32-S3: GPIO1 is RTCIO_CHANNEL_1 (rtc_io_channel.h),
+// so gpio_hold_en latches the pad through deep sleep. gpio_deep_sleep_hold_en is global
+// (already used for MODEM_DTR_PIN); wake paths only gpio_hold_dis DTR, never GPIO1 while held.
+static void heltecHoldAssert() {
+  pinMode(HELTEC_RST_PIN, OUTPUT);
+  digitalWrite(HELTEC_RST_PIN, LOW);
+  gpio_hold_en((gpio_num_t)HELTEC_RST_PIN);
+}
+static void heltecHoldReleasePins() {
+  gpio_hold_dis((gpio_num_t)HELTEC_RST_PIN);
+  pinMode(HELTEC_RST_PIN, INPUT);   // Heltec's own pull-up cold-boots it (do not drive HIGH)
+  delay(200);                       // same RST-low time as heltecReboot, before any CLI
+}
+static void heltecHoldPrepareSleep() {
+  if (!s_heltec_held) return;
+  pinMode(HELTEC_RST_PIN, OUTPUT);
+  digitalWrite(HELTEC_RST_PIN, LOW);
+  gpio_hold_en((gpio_num_t)HELTEC_RST_PIN);
 }
 
 // -------------------- modem AT --------------------
@@ -438,6 +463,16 @@ static bool modemAT(const char *cmd, uint32_t timeout_ms = 3000) {
   return ok;
 }
 
+// v1.8.4: keep the modem's network-status LED dark and make sure GNSS is off. Neither command needs network
+// registration, so this runs right after the modem answers AT, i.e. after every modem power cycle (modemPowerOn
+// is the only full power-up path; the light SMS wake does not reset the modem and keeps the earlier setting).
+// An ERROR is ignored (AT+CGNSSPWR=0 fails on modules without GNSS; AT+CNETLIGHT may differ on other modules).
+// GPS fixes still switch GNSS on later via the GPS code and off again with gpsPowerOff.
+static void modemQuietLedGnss() {
+  modemAT("AT+CNETLIGHT=0", 2000);
+  modemAT("AT+CGNSSPWR=0", 3000);
+}
+
 static bool modemPowerOn() {
   s_lp_need = 1;          // v1.7.9: RESET + PWRKEY can drop eDRX/PSM; re-send once we are registered
   s_modem_ready = false;
@@ -459,7 +494,7 @@ static bool modemPowerOn() {
   ModemSerial.begin(MODEM_BAUD, SERIAL_8N1, MODEM_RX_PIN, MODEM_TX_PIN);
   delay(500);
   for (int i = 0; i < 40; i++) {
-    if (modemAT("AT", 1000)) { s_modem_ready = true; logf("Modem online"); return true; }
+    if (modemAT("AT", 1000)) { s_modem_ready = true; logf("Modem online"); modemQuietLedGnss(); return true; }
     if (i == 20) {
       digitalWrite(MODEM_PWRKEY_PIN, HIGH);
       delay(MODEM_PWR_PULSE_MS);
@@ -996,7 +1031,7 @@ static void heltecCliEnd() {
   heltecPinsRelease();
 }
 static void heltecMonStart() {
-  if (s_busy_update) return;
+  if (s_busy_update || s_heltec_held) return;
   heltecCliBegin(); s_hm_on = true; s_hm_len = 0;
   while (HeltecSerial.available()) HeltecSerial.read();   // whatever was latched before the UART opened
 }
@@ -1045,6 +1080,11 @@ static bool tfListen(uint32_t ms) {
 
 // Runs one CLI command; returns true when a "->" reply was seen. out = reply text (prefix kept for the Worker).
 static bool heltecCli(const char *cmd, char *out, size_t cap, uint32_t timeout_ms = CLI_TIMEOUT_MS) {
+  if (s_heltec_held) {
+    snprintf(out, cap, "%s", HOLD_CLI_MSG);
+    logf("cli '%.40s' skipped: Heltec held in reset", cmd ? cmd : "");
+    return true;
+  }
   heltecCliBegin();
   // Wake a power-saving Heltec and flush any half-typed line: a bare CR is an empty command.
   heltecMonPoll();   // v1.7.4: anything unread goes through the boot matcher first
@@ -1098,6 +1138,7 @@ static bool ingestSendBig(const char *json) {
 
 static void upFromCli(const char *out);   // v1.7.5 (uptime baseline / reboot check from any stats-core reply)
 static void meshSnapshot(void) {
+  if (s_heltec_held) { logf("mesh snapshot skipped: Heltec held in reset"); return; }
   static const char *const cmds[][2] = {
     {"ver", "ver"}, {"name", "get name"}, {"clock", "clock"}, {"stats_core", "stats-core"},
     {"stats_radio", "stats-radio"}, {"stats_packets", "stats-packets"}, {"neighbors", "neighbors"},
@@ -1189,6 +1230,7 @@ static int httpsGetTls(const char *url, char *out, size_t cap, uint32_t timeout_
 // CMD wake: pull queued console commands from the Worker, run each on the Heltec CLI, post outputs.
 static bool doTsimUpdate(const char *args);
 static void pwrApplyCfg(const char *args, char *out, size_t cap);
+static void heltecHoldCmd(const char *cmd, char *out, size_t cap);
 static void gpsApplyCfg(const char *args, char *out, size_t cap);
 static void csApplyCfg(const char *args, char *out, size_t cap);
 static void wdApplyCfg(const char *args, char *out, size_t cap);
@@ -1268,6 +1310,11 @@ static int doConsoleCommands(bool sys_only = false, bool wd = false, bool *empty
     if (clean && strncasecmp(cmd, "UPDATE ", 7) == 0) {  // v1.7.2 queued Heltec update (Worker system command, watchdog wakes)
       const char *u = cmd + 7; while (*u == ' ') u++;
       bool okurl = (strncmp(u, "https://", 8) == 0 || strncmp(u, "http://", 7) == 0) && !strchr(u, ' ');
+      if (s_heltec_held) {
+        snprintf(s_mesh_body, sizeof(s_mesh_body), "{\"type\":\"cmd\",\"fw\":\"%s\",\"cmd_id\":\"%s\",\"cmd\":\"%s\",\"sys\":true,\"output\":\"%s\",\"error\":\"%s\"}",
+                 FW_VERSION, ei, ec, HOLD_REFUSE_MSG, HOLD_REFUSE_MSG);
+        ingestSendBig(s_mesh_body); remember(id); ran++; continue;
+      }
       snprintf(s_mesh_body, sizeof(s_mesh_body), "{\"type\":\"cmd\",\"fw\":\"%s\",\"cmd_id\":\"%s\",\"cmd\":\"%s\",\"sys\":true,\"output\":\"%s\"%s}", FW_VERSION, ei, ec,
                okurl ? "Heltec update starting (from the queue)" : "", okurl ? "" : ",\"error\":\"bad update URL\"");
       ingestSendBig(s_mesh_body);
@@ -1275,9 +1322,15 @@ static int doConsoleCommands(bool sys_only = false, bool wd = false, bool *empty
       if (okurl) { heltecCliEnd(); static char uc[URL_MAX]; strncpy(uc, u, sizeof(uc) - 1); uc[sizeof(uc) - 1] = 0; doUpdate(uc, true); }
       ran++; continue;
     }
+    if (clean && (strcasecmp(cmd, "HOLD") == 0 || strcasecmp(cmd, "RELEASE") == 0)) {
+      static char ho[200]; heltecHoldCmd(cmd, ho, sizeof(ho));
+      static char he[300]; jsonEsc(he, sizeof(he), ho);
+      snprintf(s_mesh_body, sizeof(s_mesh_body), "{\"type\":\"cmd\",\"fw\":\"%s\",\"cmd_id\":\"%s\",\"cmd\":\"%s\",\"sys\":true,\"output\":\"%s\"}", FW_VERSION, ei, ec, he);
+      ingestSendBig(s_mesh_body); remember(id); ran++; continue;
+    }
     if (clean && strncasecmp(cmd, "PWRCFG ", 7) == 0) {  // power/calibration config (Worker system command)
-      static char po[400]; pwrApplyCfg(cmd + 7, po, sizeof(po));
-      static char pe[600]; jsonEsc(pe, sizeof(pe), po);
+      static char po[520]; pwrApplyCfg(cmd + 7, po, sizeof(po));
+      static char pe[700]; jsonEsc(pe, sizeof(pe), po);
       snprintf(s_mesh_body, sizeof(s_mesh_body), "{\"type\":\"cmd\",\"fw\":\"%s\",\"cmd_id\":\"%s\",\"cmd\":\"%s\",\"sys\":true,\"output\":\"%s\"}", FW_VERSION, ei, ec, pe);
       ingestSendBig(s_mesh_body);
       remember(id); ran++;
@@ -2152,6 +2205,7 @@ static void flashInfoSetBase(const char *cn, int kind, uint32_t addr, uint32_t s
 }
 
 static bool flashHeltecFromFile(const char *path, const char *url) {
+  if (s_heltec_held) { logf("flash: %s", HOLD_REFUSE_MSG); return false; }
   s_flash_info[0] = 0;
   File f = LittleFS.open(path, "r");
   if (!f) { logf("flash: cannot open"); return false; }
@@ -2365,9 +2419,24 @@ static uint32_t s_lb_int_min = 30;
 static uint8_t s_lb_state = 0;          // 0 = repeat left ON (normal), 1 = repeat OFF by protection
 static float s_bat_raw_idle = 0, s_bat_idle = 0;
 static char  s_lb_pending[160] = "";    // change not yet reported to the Worker
+static bool  s_ho = false;              // v1.8.4 hold-off enable (default 0 = 1.8.3 behaviour)
+static float s_hlo = HOLD_HLO_DEF, s_hhi = HOLD_HHI_DEF;
+static int   s_hold_reason = HOLD_REASON_NONE;
+static bool  s_hold_suppress = false;   // one-shot: RELEASE of a battery hold while still below hlo
 RTC_DATA_ATTR static bool s_ext0_failed = false;
 
 static float batCal(float raw) { return raw < 0.5f ? raw : raw * s_cal_scale + s_cal_off; }  // <0.5 V = USB/no reading
+static void holdSave() {
+  Preferences p; p.begin("tsimpwr", false);
+  p.putBool("ho", s_ho);
+  p.putFloat("hlo", s_hlo);
+  p.putFloat("hhi", s_hhi);
+  p.putUChar("held", s_heltec_held ? 1 : 0);
+  p.putString("hreason", holdReasonStr(s_hold_reason));
+  p.putUChar("hsup", s_hold_suppress ? 1 : 0);
+  p.putUChar("state", s_lb_state);
+  p.end();
+}
 static void pwrLoad() {
   Preferences p; p.begin("tsimpwr", true);
   s_cal_scale = p.getFloat("scale", 1.0f); s_cal_off = p.getFloat("off", 0.0f);
@@ -2375,11 +2444,23 @@ static void pwrLoad() {
   s_lb_off = p.getFloat("lo", 3.40f); s_lb_on = p.getFloat("hi", 3.75f);
   s_lb_int_min = p.getUInt("int", 30); s_lb_state = p.getUChar("state", 0);
   String pend = p.getString("pend", ""); strncpy(s_lb_pending, pend.c_str(), sizeof(s_lb_pending) - 1);
+  s_ho = p.getBool("ho", false);
+  s_hlo = p.getFloat("hlo", HOLD_HLO_DEF); s_hhi = p.getFloat("hhi", HOLD_HHI_DEF);
+  s_heltec_held = p.getUChar("held", 0) != 0;
+  String hr = p.getString("hreason", "");
+  s_hold_reason = holdReasonFromStr(hr.c_str());
+  s_hold_suppress = p.getUChar("hsup", 0) != 0;
   p.end();
   if (!(s_cal_scale > 0.5f && s_cal_scale < 1.5f)) s_cal_scale = 1.0f;
   if (!(s_cal_off > -0.5f && s_cal_off < 0.5f)) s_cal_off = 0.0f;
   if (!(s_lb_on >= s_lb_off * LB_MIN_RATIO - 0.005f)) { s_lb_off = 3.40f; s_lb_on = 3.75f; }
   if (s_lb_int_min < 5 || s_lb_int_min > TCFG_QC_MAX) s_lb_int_min = 30;
+  if (!(s_hhi >= s_hlo * HOLD_MIN_RATIO - 0.005f) || s_hlo < HOLD_HLO_MIN || s_hhi > HOLD_HHI_MAX) {
+    s_hlo = HOLD_HLO_DEF; s_hhi = HOLD_HHI_DEF;
+  }
+  if (s_ho && !(s_hlo < s_lb_off)) s_ho = false;
+  if (!s_heltec_held) s_hold_reason = HOLD_REASON_NONE;
+  else if (s_hold_reason == HOLD_REASON_NONE) s_hold_reason = HOLD_REASON_MANUAL;
 }
 static void pwrSavePending(const char *m) {
   strncpy(s_lb_pending, m, sizeof(s_lb_pending) - 1); s_lb_pending[sizeof(s_lb_pending) - 1] = 0;
@@ -2400,14 +2481,80 @@ static bool heltecSetRepeat(bool on) {
   logf("repeat %s: set=%d verify=%d", on ? "ON" : "OFF", (int)said, (int)is);
   return is || (said && !got);
 }
+static void heltecHoldEnter(int reason, const char *why, float v) {
+  if (!s_heltec_held && reason == HOLD_REASON_BATTERY && s_lb_state == 0) {
+    heltecSetRepeat(false);  // best effort, don't block; Heltec still running until RST is held
+  }
+  s_heltec_held = true;
+  s_hold_reason = reason;
+  if (reason == HOLD_REASON_BATTERY) s_lb_state = 1;  // held in reset: repeat is off
+  heltecHoldAssert();
+  holdSave();
+  char m[160];
+  if (reason == HOLD_REASON_MANUAL) snprintf(m, sizeof(m), "Heltec held in reset (manual)");
+  else snprintf(m, sizeof(m), "Battery hold-off: Heltec held in reset at %.2fV (below %.2fV, %s)", v, s_hlo, why);
+  logf("%s", m);
+  pwrSavePending(m);
+}
+static void heltecHoldLeave(const char *why, float v, bool from_battery) {
+  if (!s_heltec_held) return;
+  int was = s_hold_reason;
+  s_heltec_held = false;
+  s_hold_reason = HOLD_REASON_NONE;
+  s_lb_state = 0;  // cold-booted stock Heltec has repeat on; keep protection coherent
+  s_up_last_t = 0; // this boot is ours, not an unexplained reboot
+  s_hw_own = rtcNow();
+  selfResetMark(s_hm.self, millis());
+  if (from_battery || was == HOLD_REASON_BATTERY)
+    s_hold_suppress = holdWantSuppress(1, v, s_hlo) != 0;
+  else s_hold_suppress = false;
+  heltecHoldReleasePins();
+  holdSave();
+  char m[160];
+  if (was == HOLD_REASON_MANUAL && !from_battery) snprintf(m, sizeof(m), "Heltec released (manual)");
+  else snprintf(m, sizeof(m), "Battery hold-off: Heltec released at %.2fV (%s)", v, why);
+  logf("%s", m);
+  pwrSavePending(m);
+}
+static void heltecHoldCmd(const char *cmd, char *out, size_t cap) {
+  float v = s_bat_idle;
+  if (!strcasecmp(cmd, "HOLD")) {
+    heltecHoldEnter(HOLD_REASON_MANUAL, "cmd", v);
+    snprintf(out, cap, "HOLD applied: heltec held in reset (manual)");
+    return;
+  }
+  if (!strcasecmp(cmd, "RELEASE")) {
+    if (!s_heltec_held) { snprintf(out, cap, "RELEASE applied: heltec not held"); return; }
+    int was = s_hold_reason;
+    bool bat = (was == HOLD_REASON_BATTERY);
+    heltecHoldLeave("cmd", v, bat);
+    snprintf(out, cap, "RELEASE applied: heltec released");
+    return;
+  }
+  snprintf(out, cap, "HOLD/RELEASE unknown");
+}
+static void heltecHoldRestore() {
+  if (!s_heltec_held) return;
+  heltecHoldAssert();
+  logf("hold: restored RST hold (%s)", holdReasonStr(s_hold_reason));
+}
 // Hysteresis on the calibrated idle voltage. Returns true if the repeater state was changed.
 static bool pwrCheck(const char *why) {
-  if (!s_lb_en) return false;
   float v = s_bat_idle;
-  if (v < 2.5f) { logf("lowbat: no valid reading (%.2fV, USB?) - skip", v); return false; }
+  bool changed = false;
+  if (s_ho || s_heltec_held) {
+    HoldIn in = { s_ho ? 1 : 0, s_hlo, s_hhi, v, s_heltec_held ? 1 : 0, s_hold_reason, s_hold_suppress ? 1 : 0 };
+    int act = holdDecide(&in);
+    if (s_hold_suppress) { s_hold_suppress = holdSuppressNext(1, v, s_hlo) != 0; holdSave(); }
+    if (act == HOLD_ACT_ASSERT) { heltecHoldEnter(HOLD_REASON_BATTERY, why, v); changed = true; }
+    else if (act == HOLD_ACT_RELEASE) { heltecHoldLeave(why, v, true); changed = true; }
+  }
+  if (!s_lb_en) return changed;
+  if (s_heltec_held) return changed;  // no Heltec CLI while RST is held
+  if (v < 2.5f) { logf("lowbat: no valid reading (%.2fV, USB?) - skip", v); return changed; }
   bool wantOff = s_lb_state == 0 && v < s_lb_off;
   bool wantOn  = s_lb_state == 1 && v >= s_lb_on;
-  if (!wantOff && !wantOn) return false;
+  if (!wantOff && !wantOn) return changed;
   bool ok = heltecSetRepeat(!wantOff);
   char m[160];
   if (ok) {
@@ -2419,7 +2566,7 @@ static bool pwrCheck(const char *why) {
   }
   logf("%s", m);
   pwrSavePending(m);
-  return ok;
+  return ok || changed;
 }
 // PWRCFG key=value ... (system command from the Worker)
 static void pwrApplyCfg(const char *args, char *out, size_t cap) {
@@ -2427,7 +2574,9 @@ static void pwrApplyCfg(const char *args, char *out, size_t cap) {
   char buf[300]; strncpy(buf, args, sizeof(buf) - 1); buf[sizeof(buf) - 1] = 0;
   char *save = nullptr; int n = 0;
   float lo = s_lb_off, hi = s_lb_on; bool thr = false;
-  bool saw_en = false, saw_int = false;
+  float hlo = s_hlo, hhi = s_hhi; bool hthr = false;
+  bool saw_en = false, saw_int = false, saw_ho = false;
+  int ho = s_ho ? 1 : 0;
   for (char *t = strtok_r(buf, " ", &save); t; t = strtok_r(nullptr, " ", &save)) {
     char *eq = strchr(t, '='); if (!eq) continue; *eq = 0; const char *k = t, *v = eq + 1;
     if (!strcmp(k, "scale")) { float f = atof(v); if (f > 0.5f && f < 1.5f) { s_cal_scale = f; p.putFloat("scale", f); n++; } }
@@ -2437,10 +2586,27 @@ static void pwrApplyCfg(const char *args, char *out, size_t cap) {
     else if (!strcmp(k, "lo")) { lo = atof(v); thr = true; }
     else if (!strcmp(k, "hi")) { hi = atof(v); thr = true; }
     else if (!strcmp(k, "int")) { uint32_t m = (uint32_t)atoi(v); if (m >= 5 && m <= TCFG_QC_MAX) { s_lb_int_min = m; p.putUInt("int", m); n++; saw_int = true; } }
+    else if (!strcmp(k, "ho")) { ho = atoi(v) != 0 ? 1 : 0; saw_ho = true; }
+    else if (!strcmp(k, "hlo")) { hlo = atof(v); hthr = true; }
+    else if (!strcmp(k, "hhi")) { hhi = atof(v); hthr = true; }
   }
-  bool rej = false;
-  if (thr) { if (hi >= lo * LB_MIN_RATIO - 0.005f && lo >= 3.0f && hi <= 4.3f) { s_lb_off = lo; s_lb_on = hi; p.putFloat("lo", lo); p.putFloat("hi", hi); n++; } else rej = true; }
-  if (!s_lb_en && s_lb_state == 1) {  // protection turned off while repeat was off: restore repeat
+  bool rej = false, hrej = false;
+  int ho_eff = saw_ho ? ho : (s_ho ? 1 : 0);
+  if (thr) {
+    bool lo_ok = (hi >= lo * LB_MIN_RATIO - 0.005f && lo >= 3.0f && hi <= 4.3f);
+    if (lo_ok && ho_eff && !holdValidate(hthr ? hlo : s_hlo, hthr ? hhi : s_hhi, lo)) lo_ok = false;
+    if (lo_ok) { s_lb_off = lo; s_lb_on = hi; p.putFloat("lo", lo); p.putFloat("hi", hi); n++; }
+    else rej = true;
+  }
+  if (hthr) {
+    if (holdValidate(hlo, hhi, s_lb_off)) { s_hlo = hlo; s_hhi = hhi; p.putFloat("hlo", hlo); p.putFloat("hhi", hhi); n++; }
+    else hrej = true;
+  }
+  if (saw_ho) {
+    if (ho && !holdValidate(s_hlo, s_hhi, s_lb_off)) hrej = true;
+    else { s_ho = ho != 0; p.putBool("ho", s_ho); n++; }
+  }
+  if (!s_lb_en && s_lb_state == 1 && !s_heltec_held) {  // protection turned off while repeat was off: restore repeat
     if (heltecSetRepeat(true)) { s_lb_state = 0; p.putUChar("state", 0); }
   }
   p.end();
@@ -2451,9 +2617,17 @@ static void pwrApplyCfg(const char *args, char *out, size_t cap) {
     s_qc_due = 0;
   }
   s_bat_idle = batCal(s_bat_raw_idle);
-  snprintf(out, cap, "PWRCFG applied %d%s: scale=%.4f off=%.3f en=%d lo=%.2f hi=%.2f int=%u imm=%d state=%s bat=%.2f",
-           n, rej ? " (thresholds REJECTED: ON must be >= OFF x1.10)" : "", s_cal_scale, s_cal_off, (int)s_lb_en, s_lb_off, s_lb_on, (unsigned)s_lb_int_min, (int)s_lb_imm,
-           s_lb_state ? "repeat_off" : "normal", s_bat_idle);
+  if (!s_ho && s_heltec_held && s_hold_reason == HOLD_REASON_BATTERY) {
+    heltecHoldLeave("pwrcfg", s_bat_idle, true);
+  }
+  const char *rej_s = "";
+  if (rej && hrej) rej_s = " (thresholds REJECTED: ON must be >= OFF x1.10; hold: release >= hold x1.10, hold < repeat-off, 3.0-4.3)";
+  else if (rej) rej_s = " (thresholds REJECTED: ON must be >= OFF x1.10)";
+  else if (hrej) rej_s = " (hold thresholds REJECTED: release must be >= hold x1.10, hold < repeat-off, 3.0-4.3)";
+  snprintf(out, cap, "PWRCFG applied %d%s: scale=%.4f off=%.3f en=%d lo=%.2f hi=%.2f int=%u imm=%d state=%s bat=%.2f ho=%d hlo=%.2f hhi=%.2f hold=%s",
+           n, rej_s, s_cal_scale, s_cal_off, (int)s_lb_en, s_lb_off, s_lb_on, (unsigned)s_lb_int_min, (int)s_lb_imm,
+           s_lb_state ? "repeat_off" : "normal", s_bat_idle, s_ho ? 1 : 0, s_hlo, s_hhi,
+           s_heltec_held ? holdReasonStr(s_hold_reason) : "off");
   logf("%s", out);
 }
 static void pwrReportPending() {
@@ -2464,9 +2638,12 @@ static void pwrReportPending() {
 }
 static size_t pwrJson(char *dst, size_t cap) {  // extra status fields
   return snprintf(dst, cap, ",\"battery_raw_v\":%.3f,\"cal_scale\":%.4f,\"cal_off\":%.3f,\"lb_en\":%s,\"lb_state\":%d,"
-                  "\"lb_lo\":%.2f,\"lb_hi\":%.2f,\"lb_int\":%u,\"lb_imm\":%s",
+                  "\"lb_lo\":%.2f,\"lb_hi\":%.2f,\"lb_int\":%u,\"lb_imm\":%s,"
+                  "\"ho\":%d,\"hlo\":%.2f,\"hhi\":%.2f,\"heltec_hold\":%d,\"hold_reason\":\"%s\"",
                   s_bat_raw_idle, s_cal_scale, s_cal_off, s_lb_en ? "true" : "false", (int)s_lb_state,
-                  s_lb_off, s_lb_on, (unsigned)s_lb_int_min, s_lb_imm ? "true" : "false");
+                  s_lb_off, s_lb_on, (unsigned)s_lb_int_min, s_lb_imm ? "true" : "false",
+                  s_ho ? 1 : 0, s_hlo, s_hhi, s_heltec_held ? 1 : 0,
+                  s_heltec_held ? holdReasonStr(s_hold_reason) : "");
 }
 
 
@@ -2756,9 +2933,10 @@ static void telemRefreshSignal() {
 static size_t telemJson(char *out, size_t cap) {
   float bl = batCal(readAdcVolts(BOARD_BAT_ADC_PIN, 2.0f)), sol = readAdcVolts(BOARD_SOLAR_ADC_PIN, 2.0f);
   int64_t now = rtcNow();
-  size_t o = snprintf(out, cap, ",\"tl\":{\"fw\":\"%s\",\"bv\":%.2f,\"bp\":%d,\"bl\":%.2f,\"sv\":%.2f,\"csq\":%d,\"rsrp\":%d,\"up\":%lu,\"wake\":%d,\"rr\":%d,\"heap\":%u,\"tc\":%.1f,\"lb\":%d",
+  size_t o = snprintf(out, cap, ",\"tl\":{\"fw\":\"%s\",\"bv\":%.2f,\"bp\":%d,\"bl\":%.2f,\"sv\":%.2f,\"csq\":%d,\"rsrp\":%d,\"up\":%lu,\"wake\":%d,\"rr\":%d,\"heap\":%u,\"tc\":%.1f,\"lb\":%d,\"heltec_hold\":%d,\"hold_reason\":\"%s\",\"ho\":%d,\"hlo\":%.2f,\"hhi\":%.2f",
     FW_VERSION, s_bat_idle, batPercent(s_bat_idle), bl, sol, s_sig_csq, s_sig_rsrp, (unsigned long)(millis() / 1000UL), (int)s_wake_cause, (int)esp_reset_reason(),
-    (unsigned)ESP.getFreeHeap(), temperatureRead(), (int)s_lb_state);
+    (unsigned)ESP.getFreeHeap(), temperatureRead(), (int)s_lb_state,
+    s_heltec_held ? 1 : 0, s_heltec_held ? holdReasonStr(s_hold_reason) : "", s_ho ? 1 : 0, s_hlo, s_hhi);
   if (o < cap) o += snprintf(out + o, cap - o, ",\"wdi\":%u,\"wdc\":%u,\"wds\":%u,\"wdh\":%u,\"wdf\":%u",
     (unsigned)s_wd_int_min, (unsigned)s_wd_chk, (unsigned)s_wd_soft, (unsigned)s_wd_hard, (unsigned)s_wd_fail);  // v1.7.1
   if (o < cap && now > 1700000000LL) o += snprintf(out + o, cap - o, ",\"ts\":%lld", (long long)now);
@@ -2854,6 +3032,12 @@ static void doStatusReport(void) {
 
 // -------------------- UPDATE --------------------
 static bool doUpdate(const char *url, bool flash_too) {
+  if (flash_too && s_heltec_held) {
+    setLastResult("FAIL: %s", HOLD_REFUSE_MSG);
+    progressf("UPDATE", "x", 5, "%s", HOLD_REFUSE_MSG);
+    ingestEvent("update", HOLD_REFUSE_MSG);
+    return false;
+  }
   heltecMonStop();   // v1.7.4: the flasher owns the Heltec UART (it resets the Heltec itself)
   s_busy_update = true;
   deadlineArm(AWAKE_MAX_UPD_S);   // v1.7.2: updates get a longer awake limit
@@ -2992,6 +3176,7 @@ static void cfgSnapshot() {
   bool interval_due = s_cs_en && (cs_h == 0 || s_cs_last <= 0 || (now >= s_cs_last && now - s_cs_last >= (int64_t)cs_h * 3600));
   bool clock_back = s_cs_en && s_cs_last > 0 && now < s_cs_last;
   // v1.7.9: low battery still blocks unless the dashboard asked (s_cs_now).
+  if (s_heltec_held) { logf("cfgsnap skipped: Heltec held in reset"); return; }
   if (!cfgsnapShouldCollect(refresh, s_cs_en, s_lb_state == 1, interval_due, clock_back)) return;
   s_cs_now = false;
   if (LittleFS.exists(CFGSNAP_B)) LittleFS.remove(CFGSNAP_B);   // crash leftover is an incomplete build
@@ -3532,6 +3717,7 @@ static void hwHandleReboot(const char *src, bool console) {
 }
 static bool s_hwa_busy = false;
 static void hwAwakeService() {
+  if (s_heltec_held) { s_hwa_flag = false; s_tf_fresh = false; return; }
   heltecMonPoll();
   tfService();   // v1.7.7: @TSIM frames that arrived while awake
   if (s_tf_fresh && !s_busy_update) {
@@ -3564,6 +3750,7 @@ static void hwAwakeService() {
 // v1.7.5 uptime poll on a timer wake. Serial only: the modem stays asleep unless a reboot is found.
 // Returns 1 when a reboot was found and accepted (caller runs hwHandleReboot), 0 otherwise.
 static int upPoll(uint32_t *up_out) {
+  if (s_heltec_held) { logf("uptime poll: skipped, Heltec held in reset"); return 0; }
   int64_t now = rtcNow();
   s_up_due = now + (int64_t)s_up_min * 60;
   float sol = readAdcVolts(BOARD_SOLAR_ADC_PIN, 2.0f);
@@ -3640,7 +3827,18 @@ static bool handleCommand(const char *from, const char *body) {
     cfgSnapshot();          // v1.7.0 settings cache, only when it is due
     return true;
   }
+  if (strcasecmp(s_cmdbuf, "HOLD") == 0 || strcasecmp(s_cmdbuf, "RELEASE") == 0) {
+    static char ho[200]; heltecHoldCmd(s_cmdbuf, ho, sizeof(ho));
+    ingestEvent("power", ho);
+    doConsoleCommands(true);
+    return true;
+  }
   if (strcasecmp(s_cmdbuf, "REBOOT") == 0) {
+    if (s_heltec_held) {
+      ingestEvent("event", HOLD_REFUSE_MSG);
+      doConsoleCommands(true);
+      return true;
+    }
     heltecReboot();
     { progressf("REBOOT", "arrows_counterclockwise", 3, "REBOOT done"); ingestEvent("reboot", "REBOOT done"); }
     doConsoleCommands(true);
@@ -3962,6 +4160,7 @@ static void sleepQuick() {
   heltecMonStop();
   g6DiagStop();
   heltecPinsRelease();
+  heltecHoldPrepareSleep();
   pinMode(MODEM_RI_PIN, INPUT);
   gpio_hold_en((gpio_num_t)MODEM_DTR_PIN);
   gpio_deep_sleep_hold_en();
@@ -4029,6 +4228,7 @@ static void goToSleep() {
   rollbackIfPending("no successful ingest before sleep");
   logf("Deep sleep; RI GPIO%d LOW", MODEM_RI_PIN);
   heltecPinsRelease();
+  heltecHoldPrepareSleep();
   modemEnableSleep();
   pinMode(MODEM_RI_PIN, INPUT);
   gpio_hold_en((gpio_num_t)MODEM_DTR_PIN);
@@ -4056,7 +4256,11 @@ static void handleUsbLine(char *line) {
     bool empty = true; doConsoleCommands(false, false, &empty); finishCmdWake(empty); return;   // v1.7.8
   }
   if (strncasecmp(line, "CLI ", 4) == 0) { heltecCli(line + 4, s_cli_out, sizeof(s_cli_out)); heltecCliEnd(); Serial.println(s_cli_out); return; }
+  if (strcasecmp(line, "HOLD") == 0 || strcasecmp(line, "RELEASE") == 0) {
+    static char ho[200]; heltecHoldCmd(line, ho, sizeof(ho)); Serial.println(ho); return;
+  }
   if (strcasecmp(line, "REBOOT") == 0) {
+    if (s_heltec_held) { logf("%s", HOLD_REFUSE_MSG); Serial.println(HOLD_REFUSE_MSG); return; }
     heltecReboot(); { progressf("REBOOT", "arrows_counterclockwise", 3, "REBOOT done"); ingestEvent("reboot", "REBOOT done"); } return;
   }
   if (strncasecmp(line, "TESTDL ", 7) == 0) {
@@ -4157,14 +4361,21 @@ void setup() {
   analogSetPinAttenuation(BOARD_BAT_ADC_PIN, ADC_11db);
   analogSetPinAttenuation(BOARD_SOLAR_ADC_PIN, ADC_11db);
   pwrLoad();
+  heltecHoldRestore();      // v1.8.4: re-assert RST hold from NVS before anything pulses RST
   gpsLoad(); csLoad(); wdLoad();
   tcfgLoad(); cidLoad();   // v1.8.0: unified check-ins (seed tsimci from legacy keys on first boot)
   smsRingLoad();            // v1.8.1: texts already executed (RTC, else NVS)
   pwrReadIdle();   // v1.6.5: idle battery, before the modem is touched
+  if (!s_ho && s_heltec_held && s_hold_reason == HOLD_REASON_BATTERY)
+    heltecHoldLeave("pwrcfg", s_bat_idle, true);
   // v1.7.1 watchdog timer wake. The RTC clock drifts, so a wake up to 10% early still counts; with battery checks off
   // the watchdog is the only timer left (GNSS warm-window wakes and OTA verification keep the full boot path).
   // v1.7.7 GPIO6 wake: the repeater's tsim wake pulse. Not a Heltec-reboot detector.
   if (s_wake_cause == ESP_SLEEP_WAKEUP_EXT1 && (esp_sleep_get_ext1_wakeup_status() & (1ULL << HELTEC_HWAKE_PIN))) {
+    if (s_heltec_held) {
+      logf("GPIO6 wake ignored: Heltec held in reset");
+      sleepQuick(); return;
+    }
     gpio_deep_sleep_hold_dis();          // DTR keeps its own pad hold until we know the modem gets touched
     heltecPinsRelease();
     pinMode(HELTEC_HWAKE_PIN, INPUT_PULLUP);   // also releases the RTC pad config from sleep
@@ -4209,10 +4420,10 @@ void setup() {
       uint32_t up = 0;
       if (qc_due) {
         logf("v1.8.0: quick check (qc=%u q=%s)", (unsigned)s_tcfg.qc, tcfgPrintQ(&s_tcfg));
-        gpio_deep_sleep_hold_dis();          // release Heltec UART/RST/BOOT pads; DTR keeps its own pad hold
+        gpio_deep_sleep_hold_dis();          // release Heltec UART/RST/BOOT pads; DTR keeps its own pad hold (RST pad hold stays if s_heltec_held)
         heltecPinsRelease();
-        if (tcfgQHas(&s_tcfg, 'b')) pwrCheck("timer");
-        if (tcfgQHas(&s_tcfg, 'u') && upPoll(&up) == 1) qc_reboot = true;
+        if (tcfgQHas(&s_tcfg, 'b') || s_ho || s_heltec_held) pwrCheck("timer");
+        if (!s_heltec_held && tcfgQHas(&s_tcfg, 'u') && upPoll(&up) == 1) qc_reboot = true;
         s_qc_due = rtcNow() + (int64_t)s_tcfg.qc * 60;
       }
       if (qc_reboot) {
@@ -4226,6 +4437,7 @@ void setup() {
         gpio_deep_sleep_hold_dis();
         gpio_hold_dis((gpio_num_t)MODEM_DTR_PIN);
         heltecPinsRelease();
+        if ((s_ho || s_heltec_held) && !qc_due) pwrCheck("wake");
         heltecMonStart();   // v1.7.4 awake reboot detection
         if (!LittleFS.begin(true)) logf("LittleFS mount failed");
         wdRun(false, true);

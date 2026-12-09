@@ -746,11 +746,41 @@ export async function resolveTarget(env, id) {
 const NUM = ["uptime", "wake", "rr", "battery_v", "battery_pct", "solar_v", "battery_load_v", "battery_raw_v", "cal_scale", "cal_off", "lb_state", "lb_lo", "lb_hi", "lb_int", "csq", "rsrp", "rsrq", "reg", "heap", "fs_free"];
 const STR = ["fw", "operator", "ip", "modem_fw", "last_update", "msg", "ts"];
 const MESH_RAW = ["heltec_cli", "ver", "name", "clock", "stats_core", "stats_radio", "stats_packets", "neighbors", "error"];
+// v1.8.4 Heltec hold-off: heltec_hold 0/1, hold_reason "battery"|"manual"|"", plus ho/hlo/hhi next to the power fields.
+export function pickHold(t) {
+  if (!t || typeof t !== "object") return {};
+  const o = {}, n = (v) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+  if (t.heltec_hold === true || t.heltec_hold === 1) o.heltec_hold = 1;
+  else if (t.heltec_hold === false || t.heltec_hold === 0) o.heltec_hold = 0;
+  if (typeof t.hold_reason === "string") {
+    const r = t.hold_reason.toLowerCase().replace(/[^a-z]/g, "");
+    o.hold_reason = r === "battery" || r === "manual" ? r : "";
+  }
+  if (t.ho === true || t.ho === 1) o.ho = 1;
+  else if (t.ho === false || t.ho === 0) o.ho = 0;
+  if (n(t.hlo) !== undefined) o.hlo = t.hlo;
+  if (n(t.hhi) !== undefined) o.hhi = t.hhi;
+  return o;
+}
+export function isHeltecHeld(t) {
+  if (!t || typeof t !== "object") return false;
+  if (t.heltec_hold === 1 || t.heltec_hold === true) return true;
+  const r = String(t.hold_reason || "");
+  return r === "battery" || r === "manual";
+}
+export function holdStateText(t) {
+  if (!isHeltecHeld(t)) return "running";
+  const r = String((t && t.hold_reason) || "");
+  if (r === "manual") return "held in reset (manual)";
+  if (r === "battery") return "held in reset (battery)";
+  return "held in reset";
+}
 export function sanitizeTelemetry(t) {
   const o = { type: ["status", "update", "reboot", "event", "mesh", "cmd"].includes(t.type) ? t.type : "event" };
   for (const k of NUM) if (typeof t[k] === "number" && Number.isFinite(t[k])) o[k] = t[k];
   for (const k of STR) if (t[k] != null) o[k] = String(t[k]).slice(0, k === "msg" ? 512 : 300);
   for (const k of ["lb_en", "lb_imm"]) if (typeof t[k] === "boolean") o[k] = t[k];
+  Object.assign(o, pickHold(t));
   if (t.type === "power") o.type = "power";
   return o;
 }
@@ -885,9 +915,9 @@ export function radioDebugVerdict(events) {
 export function radioDebugReport(input) {
   const src = input || {};
   const events = radioDebugTimeline(src);
-  const v = radioDebugVerdict(events);
   const mesh = src.mesh || {};
   const latest = src.latest || {};
+  const v = isHeltecHeld(latest) ? { verdict: "Heltec " + holdStateText(latest), kind: "held", gap_h: null } : radioDebugVerdict(events);
   const neighEvents = events.filter((e) => e.neighbors != null);
   const lteEvents = events.filter((e) => e.lte);
   const summary = {
@@ -954,7 +984,9 @@ async function handleIngest(request, env, id) {
   const hrp = hrpInfo(t.tl, entry.received_at);  // v1.7.4: Heltec reboots the T-SIM couldn't report when they happened
   if (hrp) {
     const live = t.type === "heartbeat" && t.reason === "heltec-reboot", late = live ? hrp.n - 1 : hrp.n;
-    if (late > 0) await logActivity(env, id, { type: "event", msg: `Heltec reboot detected earlier, reported late (LTE was down): ${late} reboot${late > 1 ? "s" : ""}${!live && hrp.src ? ", last " + HRP_SRC[hrp.src] : ""}${!live && hrp.at ? " at " + hrp.at.slice(11, 16) + " UTC" : ""}` });
+    const prevHrp = (await kvJson(env, `telem:${id}:latest`)) || {};
+    if (late > 0 && !isHeltecHeld(prevHrp) && !isHeltecHeld(entry) && !isHeltecHeld(t) && !isHeltecHeld(t.tl))
+      await logActivity(env, id, { type: "event", msg: `Heltec reboot detected earlier, reported late (LTE was down): ${late} reboot${late > 1 ? "s" : ""}${!live && hrp.src ? ", last " + HRP_SRC[hrp.src] : ""}${!live && hrp.at ? " at " + hrp.at.slice(11, 16) + " UTC" : ""}` });
   }
   if (t.type === "cfgsnap") {
     const items = Array.isArray(t.items) ? t.items.slice(0, 60) : [];
@@ -986,6 +1018,11 @@ async function handleIngest(request, env, id) {
     // Generic (any MeshCore-style firmware): a poll where the CLI gave no reply at all = power saving / asleep.
     const noReply = t.heltec_cli === "asleep" || (!t.ver && /no reply/i.test(String(t.error || "")));
     if (noReply) {  // keep the last good snapshot, just record that the CLI is asleep
+      const prevHold = (await kvJson(env, `telem:${id}:latest`)) || {};
+      if (isHeltecHeld(entry) || isHeltecHeld(t) || isHeltecHeld(prevHold)) {
+        await logActivity(env, id, { type: "mesh", msg: "Mesh poll: Heltec " + holdStateText({ ...prevHold, ...entry, ...pickHold(t) }) });
+        return json({ ok: true });
+      }
       await setPowersaving(env, id, true, "mesh poll: no CLI reply");
       const prevMesh = (await kvJson(env, `mesh:${id}`)) || {};
       await putJson(env, `mesh:${id}`, { ...prevMesh, cli_asleep_at: entry.received_at });
@@ -1005,7 +1042,10 @@ async function handleIngest(request, env, id) {
     const hb = parseHeartbeat(t, entry.received_at), prevWd = (await kvJson(env, `wd:${id}`)) || {};
     await putJson(env, `wd:${id}`, { ...hb, last_recovery: hb.stage === "soft" || hb.stage === "hard" ? { at: entry.received_at, stage: hb.stage } : prevWd.last_recovery || null });
     const prev = (await kvJson(env, `telem:${id}:latest`)) || {};
-    await putJson(env, `telem:${id}:latest`, { ...prev, received_at: entry.received_at, ...(t.fw ? { fw: String(t.fw).slice(0, 60) } : {}) });
+    const hold = { ...pickHold(prev), ...pickHold(t), ...pickHold(t.tl) };
+    await putJson(env, `telem:${id}:latest`, { ...prev, received_at: entry.received_at, ...(t.fw ? { fw: String(t.fw).slice(0, 60) } : {}), ...hold });
+    const held = isHeltecHeld(hold);
+    if (held && hb.reason === "heltec-reboot") return json({ ok: true });  // held: RST low is not a Heltec reboot alarm
     if (hb.stage !== "ok" || (prevWd.fails > 0) || hb.reason) {  // routine OK check-ins stay out of the activity log
       const ev = hb.events.filter((e) => e.stage !== "check" || e.result !== "ok").slice(0, 3).map((e) => `${e.stage} ${e.result}${e.at ? " " + e.at.slice(11, 16) + " UTC" : ""}`).join(", ");
       if (hb.reason === "heltec-reboot" && hb.src === "console") {  // v1.7.4: reboot sent from the dashboard console, no modem recovery
@@ -1085,7 +1125,10 @@ async function handleIngest(request, env, id) {
       await putJson(env, `rptcfg:${id}`, cv); await syncOnDemand(env, id, cv);
     }
     if (/^tsimupdate /.test(ran)) { /* T-SIM system command: says nothing about the Heltec CLI */ }
-    else if (t.heltec_cli === "asleep" || /no reply/i.test(String(t.error || ""))) await setPowersaving(env, id, true, "console: no CLI reply");
+    else if (t.heltec_cli === "asleep" || /no reply/i.test(String(t.error || ""))) {
+      const prevH = (await kvJson(env, `telem:${id}:latest`)) || {};
+      if (!isHeltecHeld(prevH) && !isHeltecHeld(t) && !isHoldCmd(ran)) await setPowersaving(env, id, true, "console: no CLI reply");
+    }
     else if (!t.error && ran === "powersaving on" && /^on\b/i.test(reply)) await setPowersaving(env, id, true, "console: powersaving on");
     else if (!t.error && ran === "powersaving" && /^on\b/i.test(reply)) await setPowersaving(env, id, true, "console: powersaving reads on");
     else if (!t.error && reply && (ran === "powersaving off" || ran === "powersaving" || ((await kvJson(env, `state:${id}`)) || {}).serial_ondemand !== true))
@@ -1369,12 +1412,15 @@ export function calcAdcMultiplier(cur, meterV, reportedV) {
   if (!(v > 0)) throw new Error("That works out to 0, which would mean \"board default\". Check the readings.");
   return v;
 }
-export const isSysCmd = (cmd) => /^(tsimupdate|pwrcfg|cfgsnap|wdcfg|tcfg)\s/i.test(String(cmd || "").trim()) || /^gps(fix|cfg)\b/i.test(String(cmd || "").trim());
+export const isHoldCmd = (cmd) => /^(HOLD|RELEASE)$/i.test(String(cmd || "").trim());
+export const isSysCmd = (cmd) => /^(tsimupdate|pwrcfg|cfgsnap|wdcfg|tcfg)\s/i.test(String(cmd || "").trim()) || /^gps(fix|cfg)\b/i.test(String(cmd || "").trim()) || isHoldCmd(cmd);
 const isTsimUpd = (c) => /^tsimupdate\s/i.test(String(c.cmd || ""));
 // ---------- power: T-SIM battery calibration + low-battery repeat protection ----------
 export const LB_RATIO = 1.10;
 export const DEFAULT_POWER = { cal_scale: 1, cal_off: 0, lb_en: false, lb_lo: 3.40, lb_hi: 3.75, lb_int: 30, lb_imm: false };
 export const QC48_FW = "1.8.3";  // quick local checks / battery interval up to 2 days
+export const HOLD_FW = "1.8.4";  // Heltec RST hold-off (ho/hlo/hhi + HOLD/RELEASE)
+export const DEFAULT_HOLD = { ho: false, hlo: 3.30, hhi: 3.70 };
 export const batPct = (v) => v == null ? null : v >= 4.15 ? 100 : v <= 3.30 ? 0 : Math.round((v - 3.30) * 100 / 0.85);  // same curve as the firmware
 const r4 = (x) => Math.round(x * 1e4) / 1e4;
 // Battery check interval max (hours): 1.8.3+ 48 h, 1.8.0–1.8.2 4 h (qc clamp), older 24 h (PWRCFG).
@@ -1383,7 +1429,9 @@ export function powerIntMaxH(fw) {
   if (fwAtLeast(fw, "1.8.0")) return 4;
   return 24;
 }
-// b: {measured_v} | {cal_scale, cal_off} | {reset_cal:true} | {lb_en, lb_lo, lb_hi, lb_int, lb_imm}. rawIdle = latest idle raw ADC volts.
+// b: {measured_v} | {cal_scale, cal_off} | {reset_cal:true} | {lb_en, lb_lo, lb_hi, lb_int, lb_imm} | {ho, hlo, hhi}.
+// rawIdle = latest idle raw ADC volts. fw is the T-SIM version (interval max, and hold keys when ho/hlo/hhi are present).
+// Older callers omit ho/hlo/hhi and fw; those results stay without hold keys.
 export function validatePower(cur, b, rawIdle, fw) {
   const o = { ...DEFAULT_POWER, ...cur };
   const maxH = powerIntMaxH(fw), maxMin = maxH * 60;
@@ -1412,9 +1460,32 @@ export function validatePower(cur, b, rawIdle, fw) {
   if (!(o.lb_hi >= o.lb_lo * LB_RATIO - 0.005))
     throw new Error(`'Turn repeat ON at/above' must be at least 10% higher than 'OFF below': with OFF at ${o.lb_lo.toFixed(2)} V, ON must be ${(Math.ceil(o.lb_lo * LB_RATIO * 100) / 100).toFixed(2)} V or more.`);
   if (!(o.lb_int >= 15 && o.lb_int <= maxMin)) throw new Error(`Check interval must be between 0.25 and ${maxH} hours.`);
+  const holdIn = b.ho !== undefined || b.hlo !== undefined || b.hhi !== undefined;
+  const holdCur = cur && (cur.ho !== undefined || cur.hlo !== undefined || cur.hhi !== undefined);
+  if (holdIn || holdCur) {
+    const asOn = (v) => v === true || v === 1 || v === "1";
+    if (b.ho !== undefined) o.ho = asOn(b.ho);
+    else if (o.ho !== undefined) o.ho = asOn(o.ho);
+    else o.ho = DEFAULT_HOLD.ho;
+    if (b.hlo !== undefined) o.hlo = Math.round(Number(b.hlo) * 100) / 100;
+    else if (!(typeof o.hlo === "number" && Number.isFinite(o.hlo))) o.hlo = DEFAULT_HOLD.hlo;
+    if (b.hhi !== undefined) o.hhi = Math.round(Number(b.hhi) * 100) / 100;
+    else if (!(typeof o.hhi === "number" && Number.isFinite(o.hhi))) o.hhi = DEFAULT_HOLD.hhi;
+    if (!(o.hlo >= 3.0)) throw new Error("'Hold Heltec in reset below' must be at least 3.00 V.");
+    if (!(o.hhi <= 4.3)) throw new Error("'Release at' must be 4.30 V or lower.");
+    if (!(o.hhi >= o.hlo * LB_RATIO - 0.005))
+      throw new Error(`'Release at' must be at least 10% higher than the hold threshold: with hold at ${o.hlo.toFixed(2)} V, release must be ${(Math.ceil(o.hlo * LB_RATIO * 100) / 100).toFixed(2)} V or more.`);
+    if (!(o.hlo < o.lb_lo))
+      throw new Error(`Hold threshold must be below the repeat-off threshold (${o.lb_lo.toFixed(2)} V).`);
+  }
   return o;
 }
-export const pwrCfgCmd = (p) => `PWRCFG scale=${p.cal_scale} off=${p.cal_off} en=${p.lb_en ? 1 : 0} lo=${p.lb_lo.toFixed(2)} hi=${p.lb_hi.toFixed(2)} int=${p.lb_int} imm=${p.lb_imm ? 1 : 0}`;
+export const pwrCfgCmd = (p) => {
+  let s = `PWRCFG scale=${p.cal_scale} off=${p.cal_off} en=${p.lb_en ? 1 : 0} lo=${p.lb_lo.toFixed(2)} hi=${p.lb_hi.toFixed(2)} int=${p.lb_int} imm=${p.lb_imm ? 1 : 0}`;
+  if (p.ho !== undefined && p.hlo != null && p.hhi != null)
+    s += ` ho=${p.ho ? 1 : 0} hlo=${Number(p.hlo).toFixed(2)} hhi=${Number(p.hhi).toFixed(2)}`;
+  return s;
+};
 // ---------- GPS / location (T-SIM firmware 1.6.7+) ----------
 export const GPS_FW = "1.6.7";
 // ---------- v1.7.0: T-SIM settings cache + telemetry on every post ----------
@@ -1835,6 +1906,12 @@ export function tlFields(tl) {
   if (n(tl.awake_ms) !== undefined && tl.awake_ms >= 0 && tl.awake_ms <= 3600000) o.awake_ms = tl.awake_ms;
   const sd = smsDiagKeep(tl.sd);  // v1.7.11 text-timing diagnostic
   if (sd) o.sms_diag = sd;
+  Object.assign(o, pickHold(tl));
+  if (n(tl.hh) !== undefined && (tl.hh === 0 || tl.hh === 1)) o.heltec_hold = tl.hh;
+  if (typeof tl.hr === "string") {
+    const r = tl.hr.toLowerCase().replace(/[^a-z]/g, "");
+    o.hold_reason = r === "battery" || r === "manual" ? r : "";
+  }
   return o;
 }
 export const DEFAULT_GPS = { auto: false, timeout_s: 180 };
@@ -1924,7 +2001,8 @@ export function tcfgEcho(x) {
 // Legacy applied lines -> the values the T-SIM confirmed.
 export function parseLegacyApplied(out) {
   const s = String(out || ""), kv = (re) => { const o = {}; for (const m of s.matchAll(re)) o[m[1]] = m[2]; return o; };
-  if (/^PWRCFG applied/.test(s)) { const o = kv(/(\w+)=(\S+)/g); return { kind: "power", v: { cal_scale: +o.scale, cal_off: +o.off, lb_en: o.en === "1", lb_lo: +o.lo, lb_hi: +o.hi, lb_int: +o.int, lb_imm: o.imm === "1" } }; }
+  if (/^PWRCFG applied/.test(s)) { const o = kv(/(\w+)=(\S+)/g); return { kind: "power", v: { cal_scale: +o.scale, cal_off: +o.off, lb_en: o.en === "1", lb_lo: +o.lo, lb_hi: +o.hi, lb_int: +o.int, lb_imm: o.imm === "1",
+    ...(o.ho !== undefined ? { ho: o.ho === "1", hlo: +o.hlo, hhi: +o.hhi } : {}) } }; }
   if (/^WDCFG applied/.test(s)) { const o = kv(/(\w+)=(\S+)/g); const v = { int_min: +o.int, hb: o.hb === "1", sms: o.sms === "1", cmd: o.cmd !== "0" };
     if (o.hwake !== undefined) v.hwake = o.hwake === "1"; if (o.upoll !== undefined) v.upoll = +o.upoll; if (o.usol !== undefined) v.usol = +o.usol; if (o.smesh !== undefined) v.smesh = o.smesh === "1";
     if (o.edrx !== undefined) v.edrx = o.edrx === "1"; if (o.psm !== undefined) v.psm = o.psm === "1"; return { kind: "watchdog", v }; }
@@ -1956,7 +2034,8 @@ export function deviceState(kind, { latest = null, wd = null, cmds = [], saved =
   }
   const L = latest || {};
   if (kind === "checkins" && L.tcfg) take(tcfgEcho(L.tcfg), L.tcfg.at || L.received_at, "telemetry");
-  if (kind === "power" && typeof L.lb_en === "boolean") take({ cal_scale: L.cal_scale, cal_off: L.cal_off, lb_en: L.lb_en, lb_lo: L.lb_lo, lb_hi: L.lb_hi, lb_int: L.lb_int, lb_imm: L.lb_imm === true }, L.pwr_at || L.received_at, "telemetry");
+  if (kind === "power" && typeof L.lb_en === "boolean") take({ cal_scale: L.cal_scale, cal_off: L.cal_off, lb_en: L.lb_en, lb_lo: L.lb_lo, lb_hi: L.lb_hi, lb_int: L.lb_int, lb_imm: L.lb_imm === true,
+    ...(L.ho !== undefined ? { ho: L.ho === true || L.ho === 1, hlo: L.hlo, hhi: L.hhi } : {}) }, L.pwr_at || L.received_at, "telemetry");
   if (kind === "watchdog" && wd && typeof wd.int_min === "number") take({ int_min: wd.int_min, hb: !!wd.hb, sms: !!wd.sms, ...(typeof wd.cmd === "boolean" ? { cmd: wd.cmd } : {}) }, wd.at || wd.received_at, "telemetry");
   const device = best ? { ...best.v, at: best.at, source: best.source } : null;
   const pending = (cmds || []).some((c) => (c.status === "queued" || c.status === "sent") && KIND_OF[String(c.cmd || "").split(/\s/)[0].toLowerCase()] === kind);
@@ -1995,6 +2074,7 @@ export const CMD_EXPIRE_MS = 7 * 24 * 3600 * 1000;
 export function cmdKind(cmd) {
   const s = String(cmd || "").trim(), w = s.split(/\s+/)[0].toLowerCase();
   if (["tcfg", "wdcfg", "pwrcfg", "cfgsnap", "gpscfg"].includes(w)) return w;
+  if (/^(HOLD|RELEASE)$/i.test(s)) return "heltec-hold";
   const m = /^set\s+(\S+)\s/i.exec(s); if (m) return "set:" + m[1].toLowerCase();
   if (/^powersaving\s+(on|off)$/i.test(s)) return "set:powersaving";
   return null;
@@ -2147,7 +2227,7 @@ async function handleDeviceCommands(request, env, id) {
   }
   const pwrOk = fwAtLeast(lat.fw, "1.6.5");  // older firmware would pass PWRCFG to the repeater CLI
   const gpsOk = fwAtLeast(lat.fw, GPS_FW);   // older firmware would pass GPSFIX/GPSCFG to the repeater CLI
-  const pending = list.filter((c) => c.status === "queued" && (c.sys || (!sysOnly && settings.console_enabled)) && (pwrOk || !/^pwrcfg\s/i.test(c.cmd || "")) && (gpsOk || !isGpsCmd(c.cmd)) && (fwAtLeast(lat.fw, CACHE_FW) || !/^cfgsnap\s/i.test(c.cmd || "")) && (fwAtLeast(lat.fw, WD_FW) || !/^wdcfg\s/i.test(c.cmd || "")) && (fwAtLeast(lat.fw, TCFG_FW) || !/^tcfg\s/i.test(c.cmd || "")) && wdOnlyOk(c, wdWake, lat.fw)).reverse();
+  const pending = list.filter((c) => c.status === "queued" && (c.sys || (!sysOnly && settings.console_enabled)) && (pwrOk || !/^pwrcfg\s/i.test(c.cmd || "")) && (gpsOk || !isGpsCmd(c.cmd)) && (fwAtLeast(lat.fw, CACHE_FW) || !/^cfgsnap\s/i.test(c.cmd || "")) && (fwAtLeast(lat.fw, WD_FW) || !/^wdcfg\s/i.test(c.cmd || "")) && (fwAtLeast(lat.fw, TCFG_FW) || !/^tcfg\s/i.test(c.cmd || "")) && (fwAtLeast(lat.fw, HOLD_FW) || !isHoldCmd(c.cmd)) && wdOnlyOk(c, wdWake, lat.fw)).reverse();
   // v1.8.0: each id once, and only the newest queued config of each kind (older ones are cancelled as replaced)
   const nServed = pending.length, served = serveDedupe(pending), superseded = nServed - served.length;
   pending.length = 0; pending.push(...served.slice(0, cmdsPerWake(lat.fw)));
@@ -2740,7 +2820,7 @@ async function deviceApi(request, env, dev, action) {
     const dsA = { latest, wd: wdLast, cmds: cmds || [] }, pick = (o, ks) => Object.fromEntries(ks.filter((k) => o && o[k] !== undefined).map((k) => [k, o[k]]));
     const device_state = {
       watchdog: deviceState("watchdog", { ...dsA, saved: pick(wdSettings, ["int_min", "hb", "sms"]) }),
-      power: deviceState("power", { ...dsA, saved: pick(pwr, ["cal_scale", "cal_off", "lb_en", "lb_lo", "lb_hi", "lb_int", "lb_imm"]) }),
+      power: deviceState("power", { ...dsA, saved: pick(pwr, ["cal_scale", "cal_off", "lb_en", "lb_lo", "lb_hi", "lb_int", "lb_imm", "ho", "hlo", "hhi"]) }),
       cache: deviceState("cache", { ...dsA, saved: pick({ ...DEFAULT_CACHE, ...(ccS || {}) }, ["en", "int_h"]) }),
       gps: deviceState("gps", { ...dsA, saved: pick({ ...DEFAULT_GPS, ...(gcfg || {}) }, ["auto", "timeout_s"]) }),
     };
@@ -2762,7 +2842,7 @@ async function deviceApi(request, env, dev, action) {
     const lurEx = lur0 && lur0.msg ? explainFlash(lur0.msg) : null;
     const lur = lur0 ? (lurEx ? { ...lur0, explain: lurEx } : lur0) : null;
     return json({ checkins, device_state, queue, radio_debug, watchdog, cache: { settings: { ...DEFAULT_CACHE, ...((await kvJson(env, `cachecfg:${id}`)) || {}) }, last: (await kvJson(env, `rptcache:${id}`)) || null, supported: fwAtLeast(latest && latest.fw, CACHE_FW), pending: (cmds || []).some((c) => /^cfgsnap\s/i.test(c.cmd || "") && (c.status === "queued" || c.status === "sent")) }, rpt: { vals: rptVals, queued: rptq, lists: rptLists, ops_pending: rptOpsQ, ops_q: rptOpsL.map((c) => redactCmd(c.cmd)), per_wake: cmdsPerWake(latest && latest.fw) }, adc: { ...(adcSt || {}), pending: adcq.length ? adcq[0].status : null }, nicks: nicks || {}, gps: gpsInfo, device: { id, name: dev.name }, source, latest, mesh, settings, schedule, commands: userCommands(cmds), awaiting: awaitingCmds(cmds),
-      power: { settings: pwr, pending: pq ? pq.status : null, wake: pwr.wake || null, event: (st && st.power_event) || null, ratio: LB_RATIO }, history: history || [], updates: {
+      power: { settings: pwr, pending: pq ? pq.status : null, wake: pwr.wake || null, event: (st && st.power_event) || null, ratio: LB_RATIO, hold_supported: fwAtLeast(latest && latest.fw, HOLD_FW) }, history: history || [], updates: {
       heltec_fw: s.heltec_fw || null, latest_available: rel, last_update_result: lur,
       last_update_sent: s.last_update_sent || null, last_action: s.last_action || null },
       powersaving: { on: s.heltec_powersaving === true, ondemand: s.serial_ondemand === true, blocks: psBlocks(s), unknown: s.heltec_powersaving === null, at: s.powersaving_at || null, source: s.powersaving_source || null },
@@ -2805,7 +2885,10 @@ async function deviceApi(request, env, dev, action) {
     let b; try { b = await request.json(); } catch { return json({ error: "bad json" }, 400); }
     const cur = (await kvJson(env, `power:${id}`)) || {};
     const L = (await kvJson(env, `telem:${id}:latest`)) || {};
+    const wantHold = b.ho !== undefined || b.hlo !== undefined || b.hhi !== undefined;
+    if (wantHold && !fwAtLeast(L.fw, HOLD_FW)) return json({ error: "Heltec hold-off needs T-SIM firmware 1.8.4 or newer." }, 409);
     let p; try { p = validatePower(cur, b, L.battery_raw_v, L.fw); } catch (e) { return json({ error: e.message }, 400); }
+    if (!fwAtLeast(L.fw, HOLD_FW)) { delete p.ho; delete p.hlo; delete p.hhi; }
     const cmd = pwrCfgCmd(p);
     const list = (await kvJson(env, `cmds:${id}`)) || [];
     const unchanged = cur.applied_at && cur.last_cmd === cmd;  // same as what the T-SIM already runs: nothing to deliver
@@ -3198,10 +3281,32 @@ async function deviceApi(request, env, dev, action) {
   }
   if (action === "status") { const [o, c] = await manualSend(env, dev, "STATUS", "STATUS"); return json(o, c); }
   if (action === "reboot") { const [o, c] = await manualSend(env, dev, "REBOOT", "REBOOT"); return json(o, c); }
+  if (action === "heltec-hold") {
+    let b = {}; try { b = await request.json(); } catch {}
+    const cmd = String(b.cmd || "").trim().toUpperCase();
+    if (cmd !== "HOLD" && cmd !== "RELEASE") return json({ error: "cmd must be HOLD or RELEASE" }, 400);
+    const L = (await kvJson(env, `telem:${id}:latest`)) || {};
+    if (!fwAtLeast(L.fw, HOLD_FW)) return json({ error: "Hold Heltec / Release Heltec need T-SIM firmware 1.8.4 or newer." }, 409);
+    const list = (await kvJson(env, `cmds:${id}`)) || [];
+    queueGuard(list, cmd);
+    const now = new Date().toISOString();
+    const entry = { id: randomHex(4), cmd, sys: true, status: "queued", queued_at: now };
+    list.unshift(entry);
+    await putJson(env, `cmds:${id}`, list.slice(0, CMD_HISTORY));
+    await logActivity(env, id, { type: "action", msg: cmd === "HOLD" ? "Hold Heltec queued" : "Release Heltec queued" });
+    let wake = null;
+    if (b.send === true) {
+      const [o, c] = await manualSend(env, dev, "STATUS", cmd === "HOLD" ? "Hold Heltec (STATUS)" : "Release Heltec (STATUS)");
+      wake = { ...o, status: c };
+    }
+    return json({ queued: entry, wake });
+  }
   if (action === "update-latest") {
     let rel;
     const retry = await bodyRetry(request);
     const st0 = await loadState(env, id);
+    const latHold = (await kvJson(env, `telem:${id}:latest`)) || {};
+    if (isHeltecHeld(latHold)) return json({ sent: false, error: `Heltec is held in reset${latHold.hold_reason === "manual" ? " (manual)" : latHold.hold_reason === "battery" ? " (battery)" : ""}; release it first.` }, 409);
     if (retry && heltecCancelActive(st0)) return json({ sent: false, error: RETRY_CANCELLED_MSG }, 409);
     const d = await dupeCheck(env, id, "heltec", retry); if (d) return json({ sent: false, error: d, duplicate: true }, 409);
     const prevSent = st0.last_update_sent;
@@ -3661,6 +3766,7 @@ export function dashboardPage(dev, acc = { kind: "d" }) {
 <div class="bar" id="upbar" hidden><i style="width:0%"></i></div><div id="uplist"></div></div></details></section>
 <section><h2>Mesh <small class="mut small" id="meshat"></small></h2>
 <p class="psnote" id="meshps" hidden>Mesh polling is paused: the repeater is in power saving and its serial CLI isn't answering. Showing the last snapshot taken while it was awake. It resumes automatically when a status check gets a CLI reply. ${PS_HTML}</p>
+<p class="psnote" id="holdnote" hidden>The Heltec is held in reset. It is not running, so it will not answer the console and this is not a reboot or a "not responding" alarm. Repeating stays off until you release it or the battery recovers.</p>
 <div class="grid" id="meshgrid">
 <div class="card"><h3>Repeater</h3><div id="m-node"></div></div>
 <div class="card"><h3>Radio</h3><div id="m-radio"></div></div>
@@ -3846,6 +3952,26 @@ export function dashboardPage(dev, acc = { kind: "d" }) {
 <label class="tog"><input type="checkbox" name="imm"> Report changes immediately (starts LTE; uses more power)</label>
 <button type="submit">Save &amp; send now</button> <button type="button" class="g" id="lbsave2">Save without sending</button><span id="lbmsg" class="msg"></span>
 <p class="small mut">"Save &amp; send now" texts the T-SIM once so it wakes and applies the settings within a few minutes. "Save without sending" waits for its next wake (useful to batch several changes).</p></form></div></details>
+<details class="card" id="hobox"><summary><b>Heltec hold-off</b><small id="hosum" class="mut"></small></summary><div class="in">
+<p class="small mut">When the battery is this low, the T-SIM holds the Heltec in reset so it stops repeating entirely until the battery recovers. That lets stock MeshCore (which has no deep-sleep command) save power. The Heltec still draws some current while held. Release must be at least 10% higher than the hold threshold, and the hold threshold must be below the repeat-off level. Needs T-SIM firmware 1.8.4+.</p>
+<p class="small mut" id="honote">Heltec hold-off (needs T-SIM 1.8.4). Update the T-SIM firmware first.</p>
+<div id="hods"></div><div id="hoinfo"></div>
+<form id="hof">
+<label class="tog"><input type="checkbox" name="en"> Heltec hold-off</label>
+<label>Hold Heltec in reset below (V) <small class="mut" id="hlopct"></small><input name="lo" type="number" step="0.01" min="3" max="4.3" value="3.30"></label>
+<label>Release at (V) <small class="mut" id="hhipct"></small><input name="hi" type="number" step="0.01" min="3.3" max="4.3" value="3.70"></label>
+<button type="submit">Save &amp; send now</button> <button type="button" class="g" id="hosave2">Save without sending</button>
+<span id="homsg" class="msg"></span>
+</form>
+<div class="acts" style="margin-top:10px">
+<button type="button" class="g" id="holdq">Hold Heltec</button>
+<button type="button" class="g" id="relq">Release Heltec</button>
+<button type="button" id="holdsend">Hold Heltec &amp; send now</button>
+<button type="button" id="relsend">Release Heltec &amp; send now</button>
+<span id="holdmsg" class="msg"></span>
+</div>
+<p class="small mut">Hold Heltec / Release Heltec queue system commands (<code>HOLD</code> / <code>RELEASE</code>) for the next wake; they are not texted unless you press send. A manual hold stays until you release it, including across T-SIM reboots. You cannot flash the Heltec while it is held.</p>
+</div></details>
 <details class="card" id="calbox"><summary><b>Battery calibration</b><small id="calsum" class="mut"></small></summary><div class="in">
 <p class="small mut">The T-SIM reads the battery at the start of each wake, before the modem is used (idle). Measure the battery with a multimeter while the T-SIM is idle and enter the value; the factor is worked out from the latest idle reading. Settings reach the T-SIM at its next wake (no extra text). The Heltec's own reading is not changed.</p>
 <div id="calinfo"></div>
@@ -3939,7 +4065,7 @@ async function load(){
  $("seen").textContent=seen?(off?"Offline · last seen ":stale?"Stale · ":"Online · ")+ago(L.received_at):"Never seen";$("seen").className="badge"+(stale||off?" stale":"");
  const ow=$("offwarn");ow.hidden=!off;if(off)ow.textContent="⚠ The T-SIM has missed "+CI.missed+" expected check-ins (expected every "+hrs(CI.expected_s/60)+" by its "+(CI.by==="schedule"?"scheduled check":"watchdog")+"; last seen "+ago(L.received_at)+", "+t(L.received_at)+" ET). Its modem may be off the network: texts won't reach it until it reconnects. The watchdog retries on its own; if it stays silent, power-cycle it on site.";
  $("c-tsim").innerHTML=kv([["Firmware",L.fw],["Last seen",L.received_at?{h:(off?'<span class="err">':"<span>")+e(ago(L.received_at))+"</span>"}:null],["Last report",t(L.received_at)],["Expected check-in",CI.expected_s?"every "+hrs(CI.expected_s/60)+" ("+(CI.by==="schedule"?"scheduled check":"watchdog")+")":"none (wakes only when texted)"],["Chip temperature",L.chip_temp_c==null?null:(imp()?(L.chip_temp_c*9/5+32).toFixed(0)+" °F":L.chip_temp_c.toFixed(0)+" °C")],["Woke by",L.wake==null?null:(WAKE[L.wake]||L.wake)],...(function(){var s=smsDiagLine(L.sms_diag);return s?[["Texts",s]]:[]})(),["Last reset",L.rr==null?null:{h:(RST_BAD[L.rr]?'<span class="err">':"<span>")+e(RST[L.rr]||String(L.rr))+"</span>"}],["Uptime",L.uptime==null?null:up(L.uptime)],...(L.edrx==null?[]:[["eDRX",L.edrx?"on, asked "+(L.edrx_req||"?")+", network "+(L.edrx_nw==="rej"?"rejected":L.edrx_nw&&L.edrx_nw!=="none"?L.edrx_nw:"not granted"):"off"]]),...(L.psm==null?[]:[["PSM",L.psm?"on, requested TAU "+(L.psm_tau||"?")+" / active "+(L.psm_act||"?")+" (grant unknown)":"off"]]),...(L.awake_ms>0?[["Previous wake",L.awake_ms>=1000?(L.awake_ms/1000).toFixed(1)+" s":L.awake_ms+" ms"]]:[])]);
- $("c-power").innerHTML=kv([["Battery (idle)",L.battery_v==null?null:L.battery_v.toFixed(2)+" V ("+L.battery_pct+"%)"],["Battery (LTE on)",L.battery_load_v==null?null:L.battery_load_v.toFixed(2)+" V"],["Solar",L.solar_v==null?null:L.solar_v.toFixed(2)+" V"],["Battery protection",L.lb_state==null?null:(L.lb_state?"Repeat OFF (low battery)":"normal")],["Free memory",L.heap==null?null:Math.round(L.heap/1024)+" KB"],["Storage free",L.fs_free==null?null:Math.round(L.fs_free/1024)+" KB"]]);
+ $("c-power").innerHTML=kv([["Battery (idle)",L.battery_v==null?null:L.battery_v.toFixed(2)+" V ("+L.battery_pct+"%)"],["Battery (LTE on)",L.battery_load_v==null?null:L.battery_load_v.toFixed(2)+" V"],["Solar",L.solar_v==null?null:L.solar_v.toFixed(2)+" V"],["Battery protection",L.lb_state==null?null:(L.lb_state?"Repeat OFF (low battery)":"normal")],["Heltec",L.heltec_hold==null&&!L.hold_reason?null:holdStateText(L)],["Free memory",L.heap==null?null:Math.round(L.heap/1024)+" KB"],["Storage free",L.fs_free==null?null:Math.round(L.fs_free/1024)+" KB"]]);
  $("c-cell").innerHTML=kv([["Signal",sig(L.csq)],["RSRP / RSRQ",L.rsrp==null?null:L.rsrp+" / "+L.rsrq],["Network",L.operator],["IP",sens(L.ip)],...(L.iccid?[["ICCID",sens(L.iccid)]]:[]),...(L.imei?[["IMEI",sens(L.imei)]]:[])]);sensApply();
  const la=U.latest_available,TS=d.tsim||{},tla=TS.latest_available;
  const US=d.update_status||{};RADCUR=!!(US.radio&&US.radio.state==="current");
@@ -3951,26 +4077,28 @@ async function load(){
  $("p-heltec").innerHTML=prog(PG.heltec,"Heltec",pending.heltec);$("p-tsim").innerHTML=prog(PG.tsim,"T-SIM",pending.tsim);
  const busy=["heltec","tsim"].some(k=>pending[k]||(PG[k]||{}).state==="running");
  setUpd("update-latest","heltec",PG.heltec,pending.heltec);setUpd("tsim-update","tsim",PG.tsim,pending.tsim);
+ if(isHeltecHeld(L)){document.querySelectorAll('button[data-a="update-latest"]').forEach(b=>{b.disabled=true;b.title="Heltec is held in reset; release it first"});const rb=$("hretry");if(rb){rb.disabled=true;rb.title="Heltec is held in reset; release it first"}}
  const C=M.core||{},R=M.radio||{},P=M.packets||{};
  $("meshat").textContent=M.received_at?"· snapshot "+ago(M.received_at)+(M.test?" · TEST DATA":""):"· no snapshot yet (press Request status)";
  $("m-node").innerHTML=kv([["Name",M.node_name],["Firmware",M.heltec_fw],["Clock",M.clock],["Battery",C.battery_mv==null?null:(C.battery_mv/1000).toFixed(2)+" V"],["Uptime",up(C.uptime_secs)],["Queue / errors",C.queue_len==null?null:C.queue_len+" / "+C.errors]]);
  $("m-radio").innerHTML=kv([["Noise floor",R.noise_floor==null?null:R.noise_floor+" dBm"],["Last RSSI",R.last_rssi==null?null:R.last_rssi+" dBm"],["Last SNR",R.last_snr==null?null:R.last_snr+" dB"],["TX airtime",up(R.tx_air_secs)],["RX airtime",up(R.rx_air_secs)]]);
  $("m-pkt").innerHTML=kv([["Received",P.recv],["Sent",P.sent],["Flood tx / rx",P.flood_tx==null?null:P.flood_tx+" / "+P.flood_rx],["Direct tx / rx",P.direct_tx==null?null:P.direct_tx+" / "+P.direct_rx],["RX errors",P.recv_errors]]);
  const N=M.neighbors,NK=d.nicks||{};NICKS=NK;$("nb").innerHTML=N==null?'<tr><td colspan=3 class="mut">No data yet</td></tr>':(N.length?N.map(n=>{const k=String(n.id||"").toUpperCase(),nm=NK[k];return '<tr><td>'+(nm?'<b>'+e(nm)+'</b> <code class="mut small">'+e(n.id)+'</code>':'<code>'+e(n.id)+'</code>')+' <button type="button" class="g sm" data-nick="'+e(k)+'" title="Name this node">✎</button></td><td>'+e(n.snr)+' dB</td><td>'+e(ago(n.heard_at))+'</td></tr>'}).join(""):'<tr><td colspan=3 class="mut">No neighbors heard</td></tr>');
- if(M.error)$("nb").innerHTML+='<tr><td colspan=3 class="err">'+e(M.error)+'</td></tr>';
+ if(M.error&&!isHeltecHeld(L))$("nb").innerHTML+='<tr><td colspan=3 class="err">'+e(M.error)+'</td></tr>';
  const sc=d.schedule||{};const HL={6:"every 6 hours",12:"every 12 hours",24:"once a day",168:"once a week"},lr=sc.last_run;
  $("schsum").textContent=S.schedule_hours?"On · "+(HL[S.schedule_hours]||"every "+S.schedule_hours+" h")+" · next "+t(sc.next_run)+" ET":"Off";
  $("schinfo").innerHTML=kv([["Status",S.schedule_hours?"On: wakes the T-SIM "+(HL[S.schedule_hours]||"every "+S.schedule_hours+" h"):"Off: the T-SIM only wakes when you press a button"],["Next check",S.schedule_hours?t(sc.next_run)+" ET":null],["Last automatic check",lr?t(lr.at)+" ET"+(lr.sent?" (text sent)":" (not sent: "+(lr.error||"error")+")"):"none yet"]]);
  $("consum").textContent=S.console_enabled?"on":"off";
  if(first){$("schon").checked=!!S.schedule_hours;$("sch").value=String(S.schedule_hours||24);$("sch").disabled=!S.schedule_hours;$("conon").checked=!!S.console_enabled;first=false}
- const PSON=!!(d.powersaving&&d.powersaving.on),PS=PSON&&!d.powersaving.ondemand;
- $("ov-prog").innerHTML=pbadge(PG.heltec,"Radio update")+pbadge(PG.tsim,"T-SIM update")+ubadge(US.radio,"Radio fw")+ubadge(US.tsim,"T-SIM fw")+(PSON?'<span class="badge mut">Power saving'+(PS?'':' · serial on demand')+'</span>':(d.powersaving&&d.powersaving.unknown?'<span class="badge mut" title="'+e(d.powersaving.source||"")+'">Power saving: unknown</span>':''));
- $("ov-radio").innerHTML=kv([["Node",M.node_name],["Firmware",M.heltec_fw||U.heltec_fw],["Updates",utext(US.radio)],["Neighbors",M.neighbors==null?null:M.neighbors.length],["Mesh snapshot",M.received_at?ago(M.received_at):"none yet"]]);
+ const PSON=!!(d.powersaving&&d.powersaving.on),PS=PSON&&!d.powersaving.ondemand,HELD=isHeltecHeld(L);
+ $("ov-prog").innerHTML=pbadge(PG.heltec,"Radio update")+pbadge(PG.tsim,"T-SIM update")+ubadge(US.radio,"Radio fw")+ubadge(US.tsim,"T-SIM fw")+(HELD?'<span class="badge mut">Heltec '+e(holdStateText(L))+'</span>':(PSON?'<span class="badge mut">Power saving'+(PS?'':' · serial on demand')+'</span>':(d.powersaving&&d.powersaving.unknown?'<span class="badge mut" title="'+e(d.powersaving.source||"")+'">Power saving: unknown</span>':'')));
+ $("ov-radio").innerHTML=kv([["Node",M.node_name],["Firmware",M.heltec_fw||U.heltec_fw],["Heltec",holdStateText(L)],["Updates",utext(US.radio)],["Neighbors",M.neighbors==null?null:M.neighbors.length],["Mesh snapshot",M.received_at?ago(M.received_at):"none yet"]]);
  showRd(d);
  $("ov-tsim").innerHTML=kv([["Firmware",TS.fw||L.fw],["Updates",utext(US.tsim)],["Last report",ago(L.received_at)],["Battery",L.battery_v==null?null:L.battery_v.toFixed(2)+" V ("+L.battery_pct+"%)"],["Signal",sig(L.csq)]]);
- $("meshps").hidden=!PS;$("meshgrid").classList.toggle("dim",PS);$("nbt").classList.toggle("dim",PS);
- $("conps").hidden=!(PS&&S.console_enabled);$("conui").hidden=!S.console_enabled||PS;
- if(PS)$("consum").textContent="paused (power saving)";
+ $("meshps").hidden=!PS||HELD;$("holdnote").hidden=!HELD;$("meshgrid").classList.toggle("dim",PS||HELD);$("nbt").classList.toggle("dim",PS||HELD);
+ $("conps").hidden=!(PS&&S.console_enabled)||HELD;$("conui").hidden=!S.console_enabled||PS||HELD;
+ if(HELD)$("consum").textContent="Heltec "+holdStateText(L);
+ else if(PS)$("consum").textContent="paused (power saving)";
  showAdc(d);showRpt(d);
  const CM=(d.commands||[]).filter(c=>!c.sys&&!c.unsolicited);const tm=$("cmds"),atB=tm.scrollHeight-tm.scrollTop-tm.clientHeight<30;tm.innerHTML=CM.length?CM.slice().reverse().map(c=>'<div class="tl"><span class="pr">$</span> '+e(c.cmd)+' <span class="ts">'+e(c.status==="done"?t(c.done_at):c.status==="queued"?"queued":c.status==="sent"?"sent, waiting…":c.status)+'</span></div>'+(c.output||c.error?'<div class="'+(c.error?"te":"to")+'">'+e(c.output||c.error)+'</div>':'')).join(""):'<div class="ts">No commands yet. Type one below, or pick from "Insert a command…".</div>';if(atB)tm.scrollTop=tm.scrollHeight;
  $("log").innerHTML=(d.history||[]).map(h=>'<tr><td>'+e(t(h.received_at))+'</td><td>'+e(h.type)+(h.test?' <b class="err">TEST</b>':'')+'</td><td>'+e(h.msg||(h.type==="status"?"Status report":""))+'</td></tr>').join("")||'<tr><td colspan=3 class="mut">No activity yet</td></tr>';
@@ -4024,12 +4152,19 @@ function showPower(d){const P=d.power||{},S=P.settings||{},L=d.latest||{},E=P.ev
  const st=L.lb_state==null?null:(L.lb_state?"Repeat OFF (battery protection)":"Repeat ON (normal)");
  $("lbsum").textContent=(S.lb_en?"on · OFF<"+S.lb_lo.toFixed(2)+" V, ON≥"+S.lb_hi.toFixed(2)+" V · checks battery every "+hrs(S.lb_int):"off")+pend;
  $("lbinfo").innerHTML=kv([["State on T-SIM",st?st+(L.lb_en===false?" · protection disabled on T-SIM":""):"not reported yet"],["Battery (idle)",L.battery_v==null?null:L.battery_v.toFixed(2)+" V "+bpct(L.battery_v)],["Last action",E?E.msg+" · "+t(E.at):"none"],["T-SIM thresholds",PD&&PD.lb_lo!=null?"OFF<"+(+PD.lb_lo).toFixed(2)+" / ON≥"+(+PD.lb_hi).toFixed(2)+" V · checks battery every "+hrs(PD.lb_int)+" · confirmed "+ago(PD.at):null]]);
+ const holdOk=!!P.hold_supported,hlo=S.hlo!=null?S.hlo:3.30,hhi=S.hhi!=null?S.hhi:3.70;
+ $("honote").hidden=holdOk;
+ $("hof").querySelectorAll("input,button").forEach(x=>x.disabled=!holdOk);
+ ["holdq","relq","holdsend","relsend"].forEach(id=>{if($(id))$(id).disabled=!holdOk});
+ $("hosum").textContent=!holdOk?"needs T-SIM 1.8.4":(S.ho?"on · hold<"+Number(hlo).toFixed(2)+" V, release≥"+Number(hhi).toFixed(2)+" V":"off")+(isHeltecHeld(L)?" · "+holdStateText(L):"")+pend;
+ $("hoinfo").innerHTML=kv([["Heltec",L.heltec_hold==null&&!L.hold_reason?null:holdStateText(L)],["Hold-off on T-SIM",S.ho?"on · hold below "+Number(hlo).toFixed(2)+" V, release at "+Number(hhi).toFixed(2)+" V":"off"],["Battery (idle)",L.battery_v==null?null:L.battery_v.toFixed(2)+" V "+bpct(L.battery_v)]]);
  if(!pwrLoaded){const f=$("lbf");f.en.checked=!!S.lb_en;f.lo.value=S.lb_lo.toFixed(2);f.hi.value=S.lb_hi.toFixed(2);f.inth.value=+(S.lb_int/60).toFixed(2);f.imm.checked=!!S.lb_imm;
-  const m=$("calm");m.scale.value=S.cal_scale;m.off.value=S.cal_off;lbPct();pwrLoaded=true}}
+  const hf=$("hof");hf.en.checked=!!S.ho;hf.lo.value=Number(hlo).toFixed(2);hf.hi.value=Number(hhi).toFixed(2);
+  const m=$("calm");m.scale.value=S.cal_scale;m.off.value=S.cal_off;lbPct();hoPct();pwrLoaded=true}}
 function showRd(d){
  const R=d.radio_debug||{},S=R.summary||{},kind=R.kind||"insufficient",v=R.verdict||"Insufficient samples";
  const el=$("rdverdict");if(el){el.className="small"+(kind==="silent"?" err":kind==="restored"?" ok":" mut");el.textContent=v;}
- const sum=$("rdsum");if(sum)sum.textContent=kind==="silent"?"· LoRa quiet":kind==="restored"?"· reboot restored mesh":"· read-only";
+ const sum=$("rdsum");if(sum)sum.textContent=kind==="silent"?"· LoRa quiet":kind==="restored"?"· reboot restored mesh":kind==="held"?"· held in reset":"· read-only";
  const meta=$("rdmeta");
  if(meta)meta.innerHTML=kv([["Neighbors now",S.neighbor_last],["Last mesh heard",S.last_mesh_at?ago(S.last_mesh_at):null],["LTE last seen",S.lte_last_at?ago(S.lte_last_at):null],["Heltec uptime",S.heltec_uptime_s==null?null:up(S.heltec_uptime_s)],["Battery",S.battery_v==null?null:(+S.battery_v).toFixed(2)+" V"],["Solar",S.solar_v==null?null:(+S.solar_v).toFixed(2)+" V"],["Reset reason",S.rr==null?null:(RST[S.rr]||String(S.rr))],["Heltec reboots in this log",S.reboots],["Radio RX count",S.rx],["Last RX age",S.rxage==null?null:up(S.rxage)],["Recoveries (rearm / radio reset / restart)",S.rh1==null&&S.rh2==null&&S.rh3==null?null:(S.rh1||0)+" / "+(S.rh2||0)+" / "+(S.rh3||0)]]);
  const tb=$("rdrows");
@@ -4049,6 +4184,9 @@ function dsHtml(ds,fmt,who){if(!ds)return "";who=who||"On T-SIM";const D=ds.devi
  if(ds.saved&&(ds.differs||!D||ds.pending))h+='<div class="small"><b>Saved here, not confirmed yet:</b> '+e(fmt(ds.saved))+' '+(ds.pending?'<span class="badge warnb">Waiting for T-SIM to confirm</span>':D?'<span class="badge warnb">Different from the T-SIM: press Save &amp; send to apply</span>':'<span class="badge warnb">Waiting for T-SIM to confirm</span>')+'</div>';
  return h}
 ${costEstimate.toString()}
+${isHeltecHeld.toString()}
+${holdStateText.toString()}
+const HOLD_FW=${JSON.stringify(HOLD_FW)};
 function ciForm(){const f=$("cif"),dl="hcmsgt".split("").filter(x=>f["do_"+x].checked).join(""),ql="bu".split("").filter(x=>f["q_"+x].checked).join("");
  return {ci:+f.ci.value,do:dl,cs:+f.cs.value,qc:+f.qc.value,q:ql,usol:f.usol_day.checked?2000:0,gto:+f.gto.value||180}}
 function ciCost(){const c=costEstimate(ciForm());$("cicost").textContent="Estimated cost: about "+c.lte_wakes_day+" LTE wake"+(c.lte_wakes_day===1?"":"s")+" a day (~"+Math.round(c.lte_secs_day/60)+" min of LTE), plus "+c.quick_wakes_day+" quick local checks (about a second each, no LTE)."}
@@ -4072,12 +4210,12 @@ function qLabel(c){return c.cmd}
 function showQueue(d){const Q=d.queue||[];const h=!Q.length?'<span class="mut">Nothing is waiting to be sent.</span>':'<b>Waiting to be sent ('+Q.length+')</b><ul style="margin:4px 0">'+Q.map(c=>'<li><code>'+e(qLabel(c))+'</code> <span class="mut">'+(c.status==="sent"?"sent to the T-SIM, waiting for its reply":"queued "+e(ago(c.queued_at)))+'</span>'+(c.status==="queued"?' <button type="button" class="g sm" data-qrm="'+e(c.id)+'">Remove</button>':'')+'</li>').join("")+'</ul>';
  ["qtray","qtray2"].forEach(x=>{if($(x))$(x).innerHTML=h})}
 document.addEventListener("click",async ev=>{const b=ev.target.closest&&ev.target.closest("[data-qrm]");if(!b)return;b.disabled=true;const r=await post("cmd-remove",{cmd_id:b.dataset.qrm});if(!r.ok){const j=await rj(r);alert(friendly(j,r.status))}load()});
-function fmtPow(P){return (P.lb_en?"protection on":"protection off")+(P.lb_lo!=null&&P.lb_hi!=null?", OFF below "+(+P.lb_lo).toFixed(2)+" V, ON at "+(+P.lb_hi).toFixed(2)+" V":"")+(P.lb_int?", checks every "+P.lb_int+" min":"")+(P.lb_imm?", reports changes at once":"")}
+function fmtPow(P){return (P.lb_en?"protection on":"protection off")+(P.lb_lo!=null&&P.lb_hi!=null?", OFF below "+(+P.lb_lo).toFixed(2)+" V, ON at "+(+P.lb_hi).toFixed(2)+" V":"")+(P.lb_int?", checks every "+P.lb_int+" min":"")+(P.lb_imm?", reports changes at once":"")+(P.ho&&P.hlo!=null?" · hold-off below "+(+P.hlo).toFixed(2)+" V, release at "+(+P.hhi).toFixed(2)+" V":P.ho===false||P.ho===0?" · hold-off off":"")}
 function fmtWd(W){return (W.int_min?"modem check every "+hrs(W.int_min):"modem check off")+(W.hb?", reports every check":", reports after a recovery only")+(W.sms?", runs waiting texts":"")}
 function fmtGps(G){return (G.auto?"GPS on every check-in":"GPS only when you ask")+(G.timeout_s?", timeout "+G.timeout_s+" s":"")}
 function fmtCache(C){return C.en?"refresh at most every "+C.int_h+" h":"automatic refresh off"}
 function showDs(d){const D=d.device_state||{};const set=(id,h)=>{if($(id))$(id).innerHTML=h};
- set("lbds",dsHtml(D.power,fmtPow));set("wdds",dsHtml(D.watchdog,fmtWd));set("gpsds",dsHtml(D.gps,fmtGps));set("cacheds",dsHtml(D.cache,fmtCache))}
+ set("lbds",dsHtml(D.power,fmtPow));set("hods",dsHtml(D.power,fmtPow));set("wdds",dsHtml(D.watchdog,fmtWd));set("gpsds",dsHtml(D.gps,fmtGps));set("cacheds",dsHtml(D.cache,fmtCache))}
 let wdLoaded=false;
 const WDST={ok:"OK",soft:"Recovered (AT+CFUN reset)",hard:"Recovered (modem power-cycle)",lowbat:"Low battery: recovery skipped",fail:"Failed"};
 function showWd(d){const W=d.watchdog||{},S=W.settings||{},X=W.last,L=d.latest||{};
@@ -4103,6 +4241,8 @@ $("wdf").onsubmit=ev=>{ev.preventDefault();saveWd(false)};$("wdsend").onclick=()
 function hrs(m){const h=m/60;return (h===1?"1 hour":(+h.toFixed(2))+" h")+(m<60?" ("+m+" min)":"")}
 function lbPct(){const f=$("lbf");$("lbopct").textContent=bpct(f.lo.value);$("lbhpct").textContent=bpct(f.hi.value);const h=+f.inth.value;$("lbih").textContent=h>=0.25&&h<=LBMAXH?"Checks battery every "+hrs(Math.round(h*60)):"0.25–"+LBMAXH+" h"}
 $("lbf").oninput=lbPct;
+function hoPct(){const f=$("hof");if(!f)return;$("hlopct").textContent=bpct(f.lo.value);$("hhipct").textContent=bpct(f.hi.value)}
+if($("hof"))$("hof").oninput=hoPct;
 async function savePwr(b,msg,send){if(send&&!confirm("Save and send ONE text now so the T-SIM wakes and applies these settings?"))return;
  const r=await post("power",{...b,send:!!send});const j=await rj(r);
  const m=!r.ok?(j.error||friendly(j,r.status)):j.unchanged?"No change: the T-SIM already uses these settings.":j.wake?(j.wake.sent?"Saved and sent — waiting for the T-SIM to wake.":"Saved. "+(j.wake.error||"Text not sent.")):"Saved. It will be applied at the T-SIM's next wake (no text sent).";
@@ -4111,8 +4251,22 @@ function lbBody(){const f=$("lbf"),lo=+f.lo.value,hi=+f.hi.value,h=+f.inth.value
  if(!(hi>=lo*1.1-0.005)){say("lbmsg",false,"ON must be at least 10% higher than OFF: with OFF at "+lo.toFixed(2)+" V, ON must be "+(Math.ceil(lo*110)/100).toFixed(2)+" V or more.");return null}
  if(!(h>=0.25&&h<=LBMAXH)){say("lbmsg",false,"Check interval must be between 0.25 and "+LBMAXH+" hours.");return null}
  return {lb_en:f.en.checked,lb_lo:lo,lb_hi:hi,lb_int_h:h,lb_imm:f.imm.checked}}
+function holdBody(){const f=$("hof"),hlo=+f.lo.value,hhi=+f.hi.value,lo=+$("lbf").lo.value;
+ if(!(hhi>=hlo*1.1-0.005)){say("homsg",false,"Release must be at least 10% higher than hold: with hold at "+hlo.toFixed(2)+" V, release must be "+(Math.ceil(hlo*110)/100).toFixed(2)+" V or more.");return null}
+ if(!(hlo<lo)){say("homsg",false,"Hold threshold must be below the repeat-off threshold ("+lo.toFixed(2)+" V).");return null}
+ if(!(hlo>=3)){say("homsg",false,"Hold threshold must be at least 3.00 V.");return null}
+ if(!(hhi<=4.3)){say("homsg",false,"Release must be 4.30 V or lower.");return null}
+ return {ho:f.en.checked,hlo:hlo,hhi:hhi,lb_lo:lo,lb_hi:+$("lbf").hi.value}}
 $("lbf").onsubmit=ev=>{ev.preventDefault();const b=lbBody();if(b)savePwr(b,"lbmsg",true)};
 $("lbsave2").onclick=()=>{const b=lbBody();if(b)savePwr(b,"lbmsg",false)};
+$("hof").onsubmit=ev=>{ev.preventDefault();const b=holdBody();if(b)savePwr(b,"homsg",true)};
+$("hosave2").onclick=()=>{const b=holdBody();if(b)savePwr(b,"homsg",false)};
+async function queueHold(cmd,send){if(send&&!confirm((cmd==="HOLD"?"Hold the Heltec in reset":"Release the Heltec")+" and text the T-SIM to run it now?"))return;
+ const r=await post("heltec-hold",{cmd:cmd,send:!!send});const j=await rj(r);
+ say("holdmsg",r.ok&&!(j.wake&&!j.wake.sent),!r.ok?(j.error||friendly(j,r.status)):j.wake?(j.wake.sent?"Queued and sent; waiting for the T-SIM to wake.":"Queued. "+(j.wake.error||"Text not sent.")):"Queued. It runs at the T-SIM's next wake (no text sent).");
+ if(r.ok)load()}
+$("holdq").onclick=()=>queueHold("HOLD",false);$("relq").onclick=()=>queueHold("RELEASE",false);
+$("holdsend").onclick=()=>queueHold("HOLD",true);$("relsend").onclick=()=>queueHold("RELEASE",true);
 $("calf").onsubmit=ev=>{ev.preventDefault();savePwr({measured_v:+ev.target.mv.value},"calmsg",true)};
 $("calsave2").onclick=()=>savePwr({measured_v:+$("calf").mv.value},"calmsg",false);
 $("calm").onsubmit=ev=>{ev.preventDefault();savePwr({cal_scale:+ev.target.scale.value,cal_off:+ev.target.off.value},"calmsg",true)};
