@@ -952,6 +952,9 @@ console.log("tag/asset version ok");
   // telemetry block on any post
   assert.deepEqual(tlFields({ bv: 3.95, bp: 78, sv: 5.1, csq: 99, tc: 41.5, fw: "tsim-updater 1.7.0" }), { battery_v: 3.95, battery_pct: 78, solar_v: 5.1, chip_temp_c: 41.5, fw: "tsim-updater 1.7.0" });
   assert.equal(tlFields({ bv: 0.1 }).battery_v, undefined, "USB power: no battery reading");
+  assert.equal(tlFields({ hh: 1, hr: "battery", ho: 1, hlo: 3.3, hhi: 3.7 }).heltec_hold, 1);
+  assert.equal(tlFields({ hh: 1, hr: "battery", ho: 1, hlo: 3.3, hhi: 3.7 }).hold_reason, "battery");
+  assert.equal(tlFields({ heltec_hold: 0, hold_reason: "manual" }).hold_reason, "manual");
   await ingest({ type: "event", msg: "x", tl: { fw: "tsim-updater 1.7.0", bv: 3.91, bp: 75, bl: 3.8, sv: 6.2, csq: 17, rsrp: -98, up: 42, heap: 150000, tc: 38.2, lb: 0, glat: 40.1, glon: -77.2, gsats: 8, gat: 1792000000 } });
   tl = await TEL(); assert.equal(tl.latest.solar_v, 6.2); assert.equal(tl.latest.chip_temp_c, 38.2); assert.equal(tl.latest.csq, 17); assert.equal(tl.latest.gps_cached.sats, 8); assert.equal(tl.latest.fw, "tsim-updater 1.7.0");
   // settings cache
@@ -2492,4 +2495,33 @@ console.log("serial.ondemand tests OK");
   assert.ok(page.includes(">Update radio firmware</button>") && page.includes(">Retry radio update</button>") && page.includes('id="hretry"') && page.includes('id="hcancel"'));
   for (const mm of page.matchAll(/<script>([\s\S]*?)<\/script>/g)) new Function(mm[1]);
   console.log("dashboard retry fix tests OK");
+}
+
+// ---------- v1.8.4: Heltec hold-off ingest fields / dashboard ----------
+{
+  const { pickHold, isHeltecHeld, holdStateText, HOLD_FW, isSysCmd, pwrCfgCmd, DEFAULT_POWER, dashboardPage } = await import("../src/index.js");
+  assert.equal(HOLD_FW, "1.8.4");
+  assert.equal(isSysCmd("HOLD"), true);
+  assert.equal(isSysCmd("RELEASE"), true);
+  assert.equal(pwrCfgCmd(DEFAULT_POWER).includes("ho="), false);
+  assert.equal(isHeltecHeld({ heltec_hold: 1, hold_reason: "manual" }), true);
+  assert.equal(holdStateText({ heltec_hold: 1, hold_reason: "manual" }), "held in reset (manual)");
+  assert.deepEqual(pickHold({ heltec_hold: true, hold_reason: "BATTERY", ho: false }), { heltec_hold: 1, hold_reason: "battery", ho: 0 });
+  const pg = dashboardPage({ id: "tsim-1", name: "x" });
+  assert.ok(pg.includes("Heltec hold-off") && pg.includes("(needs T-SIM 1.8.4)") && pg.includes("Hold Heltec") && pg.includes("Release Heltec"));
+  await admin("/admin/devices", "POST", { id: "hold-ing", name: "HoldIn", hologram_device_id: "1234567" });
+  const dHold = JSON.parse(kv.get("device:hold-ing"));
+  const ingH = (o) => call("/ingest/hold-ing", { method: "POST", headers: { "X-Device-Key": dHold.ingest_key, "Content-Type": "application/json" }, body: JSON.stringify(o) });
+  assert.equal((await ingH({ type: "status", fw: "tsim-updater 1.8.4", battery_v: 3.22, heltec_hold: 1, hold_reason: "battery", ho: 1, hlo: 3.3, hhi: 3.7, lb_en: true, lb_state: 1, lb_lo: 3.4, lb_hi: 3.75, lb_int: 30 })).status, 200);
+  const Lh = JSON.parse(kv.get("telem:hold-ing:latest"));
+  assert.equal(Lh.heltec_hold, 1);
+  assert.equal(Lh.hold_reason, "battery");
+  assert.equal(Lh.ho, 1);
+  assert.equal(Lh.hlo, 3.3);
+  assert.equal(Lh.hhi, 3.7);
+  assert.equal((await ingH({ type: "heartbeat", fw: "tsim-updater 1.8.4", stage: "ok", heltec_hold: 1, hold_reason: "manual", wd: { int: 180, hb: 1, chk: 1, ok: 1 } })).status, 200);
+  const Lh2 = JSON.parse(kv.get("telem:hold-ing:latest"));
+  assert.equal(Lh2.heltec_hold, 1);
+  assert.equal(Lh2.hold_reason, "manual");
+  console.log("v1.8.4 hold ingest/dashboard tests OK");
 }
