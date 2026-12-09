@@ -454,5 +454,7 @@ static inline bool tcfgIsSysCmd(const char *cmd) {
   if (!strncasecmp(cmd, "UPDATE ", 7)) return true;
   if (!strncasecmp(cmd, "TCFG", 4) && (cmd[4] == 0 || cmd[4] == ' ')) return true;
   if (!strncasecmp(cmd, "GPS", 3)) return true;   // GPSFIX / GPSCFG (same prefix as 1.7.x)
+  if (!strncasecmp(cmd, "HOLD", 4) && (cmd[4] == 0 || cmd[4] == ' ')) return true;
+  if (!strncasecmp(cmd, "RELEASE", 7) && (cmd[7] == 0 || cmd[7] == ' ')) return true;
   return false;
 }
